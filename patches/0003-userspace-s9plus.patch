@@ -1,0 +1,3147 @@
+diff --git a/drivers/media/mfc/hakios.mfc_enc_dev.h b/drivers/media/mfc/hakios.mfc_enc_dev.h
+new file mode 100644
+index 00000000..39be73b6
+--- /dev/null
++++ b/drivers/media/mfc/hakios.mfc_enc_dev.h
+@@ -0,0 +1,29 @@
++/* /dev/hakios-enc: the Exynos video block as an H.264 encoder. One client at a time. Annex B out. */
++#ifndef HAKIOS_MFC_ENC_DEV_H
++#define HAKIOS_MFC_ENC_DEV_H
++#include <stdint.h>
++#include <sys/ioccom.h>
++
++struct hakios_enc_open {
++	uint32_t width, height;         /* even; at most 1920x1088 or upright */
++	uint32_t fps, bitrate, gop;     /* gop: pictures between IDR pictures */
++	uint32_t profile, level;        /* 0 baseline, 1 main, 2 high; level 31, 40... (0: chosen) */
++	uint32_t signal;                /* 0, or 1 << 31 | full range << 25 | 1 << 24 | primaries << 16 | transfer << 8 | matrix */
++	uint64_t header;                /* room of 256 bytes: the parameter sets */
++	uint32_t header_bytes;          /* out */
++	uint32_t pad;
++};
++struct hakios_enc_frame {
++	uint64_t y, uv, out;            /* NV12 in, stream out */
++	uint32_t y_stride, uv_stride;
++	uint32_t room;                  /* at `out` */
++	uint32_t force_idr;
++	uint32_t bitrate;               /* 0: as it was */
++	uint32_t bytes, type;           /* out: type 1 I (always IDR), 2 P, 0 or 4 nothing */
++	uint32_t us_copy, us_block;     /* out: times */
++	uint32_t pad;
++};
++#define HAKIOS_ENC_OPEN         _IOWR('E', 0x30, struct hakios_enc_open)
++#define HAKIOS_ENC_FRAME        _IOWR('E', 0x31, struct hakios_enc_frame)
++#define HAKIOS_ENC_CLOSE        _IO('E', 0x32)
++#endif
+diff --git a/tools/ios27/camera/build.sh b/tools/ios27/camera/build.sh
+index 1d8e9a52..8309ae59 100755
+--- a/tools/ios27/camera/build.sh
++++ b/tools/ios27/camera/build.sh
+@@ -12,9 +12,9 @@ OUT=${1:-$HERE/cam.dylib}
+ SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+ xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
+ 	-dynamiclib -install_name /usr/lib/cam.dylib \
+-	-DHAKIOS_CAMERA_N104 -DHAKIOS_CAMERA_CONSOLE '-DHAKIOS_CAMERA_FW="/private/var/hakios/camera"' -I"$SRC" -I"$HERE" \
++	-DHAKIOS_CAMERA_N104 -DHAKIOS_CAMERA_CONSOLE '-DHAKIOS_CAMERA_FW="/private/var/hakios/camera"' -I"$SRC" -I"$HERE" -I"$HERE/../../../drivers/media/mfc" \
+ 	-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc \
+-	-o "$OUT" "$HERE/camera27.c" "$HERE/camera_trace.c" "$HERE/camera_oslog.c" "$HERE/camera_formats.c" "$HERE/camera_apptrace.c" "$HERE/camera_statetrace.c" "$HERE/camera_layout.c" "$HERE/camera_refuse.c" "$HERE/camera_flowtrace.c" "$HERE/camera_colour.c" "$HERE/camera_sbtrace.c" "$HERE/camera_tenbit.c" "$HERE/camera_outputs.c" "$HERE/camera_flownext.c" "$HERE/camera_previewtrace.c" "$HERE/camera_stills.c" "$HERE/camera_connecttrace.c" "$HERE/camera_metal.c" "$HERE/camera_pixeltrace.c" "$HERE/camera_stitchtrace.c" \
++	-o "$OUT" "$HERE/camera27.c" "$HERE/camera_trace.c" "$HERE/camera_oslog.c" "$HERE/camera_formats.c" "$HERE/camera_apptrace.c" "$HERE/camera_statetrace.c" "$HERE/camera_layout.c" "$HERE/camera_refuse.c" "$HERE/camera_flowtrace.c" "$HERE/camera_colour.c" "$HERE/camera_sbtrace.c" "$HERE/camera_tenbit.c" "$HERE/camera_outputs.c" "$HERE/camera_flownext.c" "$HERE/camera_previewtrace.c" "$HERE/camera_stills.c" "$HERE/camera_connecttrace.c" "$HERE/camera_metal.c" "$HERE/camera_pixeltrace.c" "$HERE/camera_stitchtrace.c" "$HERE/camera_rotate.c" "$HERE/camera_encode.c" \
+ 	"$SRC/camera_device.c" "$SRC/camera_say.c" "$SRC/camera_isp.c"
+ codesign -f -s - "$OUT" 2>/dev/null
+ [ "$(lipo -archs "$OUT")" = arm64 ] || { echo "build.sh: $(basename "$OUT") is not plain arm64" >&2; exit 1; }
+diff --git a/tools/ios27/camera/camera27.c b/tools/ios27/camera/camera27.c
+index f5eefd2f..c6a6763f 100644
+--- a/tools/ios27/camera/camera27.c
++++ b/tools/ios27/camera/camera27.c
+@@ -56,6 +56,7 @@
+  * device for anything 16.5's did not, and whether Camera.app's session builds, are what the phone test is for
+  * (docs/ios27/CAMERA.md).
+  */
++#include <mach/mach.h>
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <dlfcn.h>
+ #include <fcntl.h>
+@@ -63,6 +64,9 @@
+ #include <objc/message.h>
+ #include <objc/runtime.h>
+ #include <pthread.h>
++#include <CoreVideo/CoreVideo.h>
++#include <CoreMedia/CoreMedia.h>
++#include <dispatch/dispatch.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+@@ -141,6 +145,14 @@ static IMP original_audio_source_start;
+ static BOOL
+ audio_source_start(id self, SEL selector, id *error)
+ {
++	/*
++	 * CoreAudio's sample time jumps here by as much as the phone has been on, and the node filled the jump with silence:
++	 * one block of 382 MB, and the process was killed for its memory in the middle of a film. iOS has a switch for it.
++	 */
++	Ivar fill = class_getInstanceVariable(object_getClass(self), "_silenceFramesFillingDisabled");
++	if (fill != NULL) {
++		*((bool *)(void *)self + ivar_getOffset(fill)) = true;
++	}
+ 	BOOL started = ((BOOL (*)(id, SEL, id *))original_audio_source_start)(self, selector, error);
+ 	id made = error != NULL ? *error : nil;
+ 	long code = made != nil ? ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code")) : 0;
+@@ -199,11 +211,226 @@ gnr_render(id self, SEL selector, void *sample_buffer, id input)
+ 	}
+ }
+ 
++/*
++ * BWUBNode (the fusion of several frames, for the Neural Engine) cannot set its processing up on this phone: it says so with
++ * a node error (-16808) at the shutter, before the picture has come, and everything after it gives the photograph up. One
++ * frame needs no fusion: the picture goes past it as it came, and that error is not passed on.
++ */
++/*
++ * The still processors' sensor configurations by port type (the sensors' calibration, which this phone's have none of) are
++ * an empty dictionary here, and an empty one refuses every port type (-12780, "Unsupported port type"): the encoder too.
++ * None at all is not asked: nil is answered in place of an empty one.
++ */
++static IMP original_sensor_configurations;
++
++static id
++sensor_configurations(id self, SEL selector)
++{
++	id all = ((id (*)(id, SEL))original_sensor_configurations)(self, selector);
++
++	return all != nil && CFDictionaryGetCount((CFDictionaryRef)all) == 0 ? nil : all;
++}
++
++static IMP original_emit_node_error;
++
++static void
++ub_render(id self, SEL selector, void *sample_buffer, id input)
++{
++	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
++
++	CVImageBufferRef pb = sample_buffer != NULL ? CMSampleBufferGetImageBuffer((CMSampleBufferRef)sample_buffer) : NULL;
++	CFTypeRef blank = pb != NULL ? CVBufferCopyAttachment(pb, CFSTR("hakios.still.blank"), NULL) : NULL;
++	bool drop = blank == kCFBooleanTrue;
++
++	(void)selector, (void)input;
++	if (blank != NULL) {
++		CFRelease(blank);
++	}
++	if (drop) {     /* the rest of the burst (camera_device.c, StillImageCaptureNow) */
++		return;
++	}
++	say("a photograph goes past the fusion of frames as it came");
++	if (output != nil && sample_buffer != NULL) {
++		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
++	}
++}
++
++static void
++emit_node_error(id self, SEL selector, id error)
++{
++	id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
++
++	if (node != nil && strcmp(class_getName(object_getClass(node)), "BWUBNode") == 0) {
++		return;
++	}
++	((void (*)(id, SEL, id))original_emit_node_error)(self, selector, error);
++}
++
++/*
++ * A movie's settings: HEVC of the whole picture (1504x1128), which the software encoder here makes at a few frames a second.
++ * H.264 at 1280x720 (or upright): the chip's video block makes it (camera_encode.c), or the software encoder does.
++ */
++static IMP original_video_settings;
++extern bool hakios_register_h264_encoder(void);          /* camera_encode.c: the video block of the chip */
++static bool block_encodes;
++
++static id
++video_settings(id self, SEL selector)
++{
++	CFDictionaryRef d = (CFDictionaryRef)((id (*)(id, SEL))original_video_settings)(self, selector), from;
++	CFTypeRef w, h;
++	int width = 0, height = 0, rate = block_encodes ? 10000000 : 4000000, second = 1, thirty = 30, big = 1280, small = 720;
++
++	if (d == NULL || CFGetTypeID(d) != CFDictionaryGetTypeID() || (w = CFDictionaryGetValue(d, CFSTR("AVVideoWidthKey"))) == NULL ||
++	    (h = CFDictionaryGetValue(d, CFSTR("AVVideoHeightKey"))) == NULL) {
++		return (id)d;
++	}
++	CFNumberGetValue(w, kCFNumberIntType, &width);
++	CFNumberGetValue(h, kCFNumberIntType, &height);
++	if (width * height < 1280 * 720) {
++		return (id)d;
++	}
++	CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, d);
++	CFMutableDictionaryRef c = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	CFNumberRef n[] = { CFNumberCreate(NULL, kCFNumberIntType, &big), CFNumberCreate(NULL, kCFNumberIntType, &small),
++	    CFNumberCreate(NULL, kCFNumberIntType, &rate), CFNumberCreate(NULL, kCFNumberIntType, &second),
++	    CFNumberCreate(NULL, kCFNumberIntType, &thirty) };
++
++	from = CFDictionaryGetValue(d, CFSTR("AVVideoCompressionPropertiesKey"));
++	CFDictionarySetValue(c, CFSTR("AllowFrameReordering"), kCFBooleanFalse);
++	CFDictionarySetValue(c, CFSTR("RealTime"), kCFBooleanTrue);
++	CFDictionarySetValue(c, CFSTR("ProfileLevel"), block_encodes ? CFSTR("H264_High_AutoLevel") : CFSTR("H264_Baseline_AutoLevel"));
++	CFDictionarySetValue(c, CFSTR("AverageBitRate"), n[2]);
++	CFDictionarySetValue(c, CFSTR("MaxKeyFrameIntervalDuration"), n[3]);
++	CFDictionarySetValue(c, CFSTR("ExpectedFrameRate"), from != NULL && CFDictionaryGetValue(from, CFSTR("ExpectedFrameRate")) != NULL ?
++	    CFDictionaryGetValue(from, CFSTR("ExpectedFrameRate")) : (CFTypeRef)n[4]);
++	CFDictionarySetValue(m, CFSTR("AVVideoCompressionPropertiesKey"), c);
++	CFDictionarySetValue(m, CFSTR("AVVideoCodecKey"), CFSTR("avc1"));
++	CFDictionarySetValue(m, CFSTR("AVVideoWidthKey"), width >= height ? n[0] : n[1]);
++	CFDictionarySetValue(m, CFSTR("AVVideoHeightKey"), width >= height ? n[1] : n[0]);
++	CFDictionarySetValue(m, CFSTR("AVVideoScalingModeKey"), CFSTR("AVVideoScalingModeResizeAspectFill"));
++	CFRelease(c);
++	for (int i = 0; i < 5; i++) {
++		CFRelease(n[i]);
++	}
++	return ((id (*)(id, SEL))objc_msgSend)((id)m, sel_registerName("autorelease"));
++}
++
++/*
++ * The software encoder falls behind the camera (17 to 26 pictures a second of 30), and the pictures waited for it with no
++ * end: memory, and a film saved long after it was stopped. A picture that comes to the encoder a quarter of a second late
++ * is left out. (Never one that carries the recording's own marks: its start, its stop.)
++ */
++static IMP original_compress;
++extern kern_return_t mach_vm_region_recurse(vm_map_read_t, mach_vm_address_t *, mach_vm_size_t *, natural_t *, vm_region_recurse_info_t, mach_msg_type_number_t *);
++static _Atomic unsigned film_in, film_out;
++
++/* what this process's memory is made of, by the kind of region: every 60th picture of a film */
++static void
++memory_by_kind(void)
++{
++	mach_vm_address_t at = 0;
++	mach_vm_size_t size;
++	unsigned long dirty[256] = { 0 }, count[256] = { 0 };
++	natural_t depth = 0;
++	char line[600];
++	int n = 0;
++
++	for (;;) {
++		vm_region_submap_info_data_64_t info;
++		mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64;
++		if (mach_vm_region_recurse(mach_task_self(), &at, &size, &depth, (vm_region_recurse_info_t)&info, &c) != KERN_SUCCESS) {
++			break;
++		}
++		if (info.is_submap) {
++			depth++;
++			continue;
++		}
++		dirty[info.user_tag & 255] += info.pages_resident + info.pages_swapped_out;
++		count[info.user_tag & 255]++;
++		at += size;
++	}
++	line[0] = 0;
++	for (int k = 0; k < 10; k++) {
++		int best = 0;
++		for (int i = 1; i < 256; i++) {
++			best = dirty[i] > dirty[best] ? i : best;
++		}
++		if (dirty[best] == 0) {
++			break;
++		}
++		n += snprintf(line + n, sizeof(line) - n, " tag %d: %lu pages in %lu;", best, dirty[best], count[best]);
++		dirty[best] = 0;
++	}
++	say("film memory:%s", line);
++}
++
++static void
++compress(id self, SEL selector, void *sample_buffer, id input)
++{
++	static unsigned given, dropped;
++	CMSampleBufferRef sb = sample_buffer;
++
++	if (sb != NULL && CMSampleBufferGetImageBuffer(sb) != NULL) {
++		double late = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb));
++		bool marked = false;
++		static double least = 1e9;      /* the pictures' clock may stand off from the host's, by a constant */
++		static double before;
++
++		if (late < least || late - before > 5 || before - late > 5) {
++			least = late;
++		}
++		before = late;
++		late -= least;
++		CFDictionaryRef a = CMCopyDictionaryOfAttachments(NULL, sb, kCMAttachmentMode_ShouldPropagate);
++		CFDictionaryRef b = CMCopyDictionaryOfAttachments(NULL, sb, kCMAttachmentMode_ShouldNotPropagate);
++
++		for (int k = 0; k < 2; k++) {
++			CFDictionaryRef d = k ? b : a;
++			CFIndex n = d != NULL ? CFDictionaryGetCount(d) : 0;
++			const void *keys[64];
++
++			if (n > 0 && n <= 64) {
++				CFDictionaryGetKeysAndValues(d, keys, NULL);
++				for (CFIndex i = 0; i < n; i++) {
++					marked |= CFGetTypeID(keys[i]) == CFStringGetTypeID() &&
++					    (CFStringFind(keys[i], CFSTR("FileWriter"), 0).length > 0 || CFStringFind(keys[i], CFSTR("Recording"), 0).length > 0);
++				}
++			} else if (n > 64) {
++				marked = true;
++			}
++			if (d != NULL) {
++				CFRelease(d);
++			}
++		}
++		if (++given % 60 == 0) {
++			say("film: %u pictures to the encoder, %u left out, %u came out, this one %.0f ms late", given, dropped, film_out, late * 1000);
++			memory_by_kind();
++		}
++		if (!block_encodes && late > 0.25 && !marked) {
++			dropped++;
++			return;
++		}
++	}
++	((void (*)(id, SEL, void *, id))original_compress)(self, selector, sample_buffer, input);
++}
++
+ static IMP original_emit_sample_buffer;
+ 
+ static void
+ emit_sample_buffer(id self, SEL selector, void *sample_buffer)
+ {
++	{
++		static Class compressor;
++		id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
++		if (compressor == NULL) {
++			compressor = objc_getClass("BWVideoCompressorNode");
++		}
++		if (node != nil && object_getClass(node) == compressor) {
++			film_out++;
++		}
++	}
++
+ 	static bool said;
+ 
+ 	if (sample_buffer == NULL) {
+@@ -264,6 +491,12 @@ static struct replacement {
+ 	{ "FigCaptureStillImageSettings", "qualityPrioritization", true, 2, 'i', (IMP)quality_prioritization,
+ 	  &original_quality_prioritization, false },
+ 	{ "BWGNRNode", "renderSampleBuffer:forInput:", true, 4, 'v', (IMP)gnr_render, NULL, false },
++	{ "BWUBNode", "renderSampleBuffer:forInput:", true, 4, 'v', (IMP)ub_render, NULL, false },
++	{ "BWStillImageProcessorControllerConfiguration", "sensorConfigurationsByPortType", true, 2, '@', (IMP)sensor_configurations,
++	  &original_sensor_configurations, false },
++	{ "BWVideoCompressorNode", "renderSampleBuffer:forInput:", true, 4, 'v', (IMP)compress, &original_compress, false },
++	{ "FigCaptureMovieFileRecordingSettings", "videoSettings", true, 2, '@', (IMP)video_settings, &original_video_settings, false },
++	{ "BWNodeOutput", "emitNodeError:", true, 3, 'v', (IMP)emit_node_error, &original_emit_node_error, false },
+ 	{ "BWNodeOutput", "emitSampleBuffer:", true, 3, 'v', (IMP)emit_sample_buffer, &original_emit_sample_buffer, false },
+ };
+ #define REPLACEMENTS (sizeof(replacements) / sizeof(replacements[0]))
+@@ -314,6 +547,7 @@ image_added(const struct mach_header *header, intptr_t slide)
+ 	scioncam_layout_fallback();
+ 	scioncam_no_thumbnails();
+ 	scioncam_colour_info();
++	{ extern void scioncam_rotate(void); scioncam_rotate(); }  /* camera_rotate.c */
+ 	if (trace_level > 0) {
+ 		scioncam_trace_vendor();
+ 		scioncam_trace_state();
+@@ -385,6 +619,7 @@ scion_camera_init(void)
+ 		trace_start(name);
+ 	}
+ 	register_hevc_encoder();
++	block_encodes = hakios_register_h264_encoder();
+ 	scioncam_metal_client();                /* camera_metal.c: cam_metal=1 only */
+ 	_dyld_register_func_for_add_image(image_added);
+ }
+diff --git a/tools/ios27/camera/camera_encode.c b/tools/ios27/camera/camera_encode.c
+new file mode 100644
+index 00000000..0ff8232e
+--- /dev/null
++++ b/tools/ios27/camera/camera_encode.c
+@@ -0,0 +1,549 @@
++/*
++ * H.264 made by the phone's video block (/dev/hakios-enc, enc/hakios.mfc_enc.h) as a VideoToolbox encoder, registered
++ * in this process: hakios_register_h264_encoder(). One session at a time; when the block is not to be had, `create`
++ * says so and VideoToolbox goes on to the software encoder.
++ */
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreMedia/CoreMedia.h>
++#include <CoreVideo/CoreVideo.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++#include "hakios.mfc_enc_dev.h"
++
++#define ENC_DEV                 "/dev/hakios-enc"
++#define NOT_SUPPORTED           (-12900)        /* kVTPropertyNotSupportedErr */
++#define COULD_NOT_FIND          (-12908)        /* kVTCouldNotFindVideoEncoderErr */
++#define MALFUNCTION             (-12912)        /* kVTVideoEncoderMalfunctionErr */
++#define ROOM                    (2u << 20)
++
++static CFTypeID (*GetClassID)(void);
++static void *(*GetCMBaseObject)(void *);
++static OSStatus (*SetPixelBufferAttributes)(void *, CFDictionaryRef);
++static OSStatus (*CreateFormat)(void *, uint32_t, int32_t, int32_t, CFDictionaryRef, CMFormatDescriptionRef *);
++static OSStatus (*Emit)(void *, void *, OSStatus, uint32_t, CMSampleBufferRef);
++static OSStatus (*DerivedCreate)(CFAllocatorRef, const void *, CFTypeID, void **);
++static void *(*DerivedStorage)(void *);
++
++struct enc {
++	int fd;
++	void *session;
++	int32_t width, height;
++	bool open, failed;
++	CMFormatDescriptionRef format;
++	CFMutableDictionaryRef properties;
++	uint8_t *stream;
++	uint32_t n, late;
++	uint64_t bytes, us;
++};
++
++static void
++esay(const char *format, ...)
++{
++	static int console = -1;
++	char line[300];
++	va_list ap;
++	int n = snprintf(line, sizeof(line), "HAKENC[%d]: ", getpid());
++
++	va_start(ap, format);
++	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
++	va_end(ap);
++	if (n > (int)sizeof(line) - 2) {
++		n = sizeof(line) - 2;
++	}
++	line[n++] = '\n';
++	if (console < 0) {
++		console = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
++	}
++	(void)write(console >= 0 ? console : 2, line, (size_t)n);
++}
++
++static double
++number(struct enc *e, CFStringRef key, double otherwise)
++{
++	CFTypeRef v = CFDictionaryGetValue(e->properties, key);
++	double d = 0;
++
++	return v != NULL && CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue(v, kCFNumberDoubleType, &d) && d > 0 ? d : otherwise;
++}
++
++static uint32_t
++bitrate(struct enc *e)
++{
++	double b = number(e, CFSTR("AverageBitRate"), (double)e->width * e->height * 10);
++
++	return b < 100000 ? 100000 : b > 60000000 ? 60000000 : (uint32_t)b;
++}
++
++static uint32_t
++colour(CVPixelBufferRef pb, CFStringRef key, const char *const *names, const uint8_t *codes, unsigned n, uint32_t otherwise)
++{
++	CFTypeRef v = CVBufferCopyAttachment(pb, key, NULL);
++	char text[64] = "";
++
++	if (v != NULL) {
++		if (CFGetTypeID(v) == CFStringGetTypeID()) {
++			CFStringGetCString(v, text, sizeof(text), kCFStringEncodingUTF8);
++		}
++		CFRelease(v);
++	}
++	for (unsigned i = 0; i < n; i++) {
++		if (strcmp(text, names[i]) == 0) {
++			return codes[i];
++		}
++	}
++	return otherwise;
++}
++
++/* the block's session, at the first picture: its range and colours go into the stream's header */
++static OSStatus
++start_block(struct enc *e, CVPixelBufferRef pb)
++{
++	static const char *const pn[] = { "ITU_R_709_2", "P3_D65", "SMPTE_C", "EBU_3213", "ITU_R_2020" };
++	static const uint8_t pc[] = { 1, 12, 6, 5, 9 };
++	static const char *const mn[] = { "ITU_R_709_2", "ITU_R_601_4", "ITU_R_2020" };
++	static const uint8_t mc[] = { 1, 6, 9 };
++	uint8_t header[256], avcc[300];
++	uint32_t sps = 0, sps_n = 0, pps = 0, pps_n = 0, starts[8], ns = 0;
++	bool full = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
++	CFTypeRef level = CFDictionaryGetValue(e->properties, CFSTR("ProfileLevel"));
++	double fps = number(e, CFSTR("ExpectedFrameRate"), 30), seconds = number(e, CFSTR("MaxKeyFrameIntervalDuration"), 2);
++	struct hakios_enc_open o = {
++		.width = (uint32_t)e->width, .height = (uint32_t)e->height, .fps = (uint32_t)(fps + 0.5), .bitrate = bitrate(e),
++		.profile = 2, .header = (uint64_t)(uintptr_t)header,
++		.signal = 1u << 31 | (uint32_t)full << 25 | 1u << 24 | colour(pb, kCVImageBufferColorPrimariesKey, pn, pc, 5, 1) << 16 | 1u << 8 |
++		    colour(pb, kCVImageBufferYCbCrMatrixKey, mn, mc, 3, 1),
++	};
++
++	o.fps = o.fps < 1 ? 1 : o.fps > 240 ? 240 : o.fps;
++	o.gop = (uint32_t)number(e, CFSTR("MaxKeyFrameInterval"), 100000);
++	if (o.gop > seconds * o.fps) {
++		o.gop = (uint32_t)(seconds * o.fps);
++	}
++	o.gop = o.gop < 1 ? 1 : o.gop > 600 ? 600 : o.gop;
++	if (level != NULL && CFGetTypeID(level) == CFStringGetTypeID()) {
++		o.profile = CFStringHasPrefix(level, CFSTR("H264_Baseline")) ? 0 : CFStringHasPrefix(level, CFSTR("H264_Main")) ? 1 : 2;
++	}
++	if (ioctl(e->fd, HAKIOS_ENC_OPEN, &o) != 0) {
++		esay("%dx%d: the block does not start: %s", e->width, e->height, strerror(errno));
++		return MALFUNCTION;
++	}
++	e->open = true;
++	for (uint32_t i = 0; i + 3 <= o.header_bytes && ns < 8; i++) {
++		if (header[i] == 0 && header[i + 1] == 0 && header[i + 2] == 1) {
++			starts[ns++] = i + 3;
++			i += 2;
++		}
++	}
++	for (uint32_t i = 0; i < ns; i++) {
++		uint32_t at = starts[i], end = i + 1 < ns ? starts[i + 1] - 3 : o.header_bytes;
++
++		while (end > at && header[end - 1] == 0) {
++			end--;
++		}
++		if ((header[at] & 31) == 7) {
++			sps = at, sps_n = end - at;
++		} else if ((header[at] & 31) == 8) {
++			pps = at, pps_n = end - at;
++		}
++	}
++	if (sps_n < 4 || pps_n == 0) {
++		esay("no parameter sets in the header of %u bytes", o.header_bytes);
++		return MALFUNCTION;
++	}
++	uint32_t n = 0;
++
++	avcc[n++] = 1;
++	memcpy(avcc + n, header + sps + 1, 3);
++	n += 3;
++	avcc[n++] = 0xff;
++	avcc[n++] = 0xe1;
++	avcc[n++] = 0;
++	avcc[n++] = (uint8_t)sps_n;
++	memcpy(avcc + n, header + sps, sps_n);
++	n += sps_n;
++	avcc[n++] = 1;
++	avcc[n++] = 0;
++	avcc[n++] = (uint8_t)pps_n;
++	memcpy(avcc + n, header + pps, pps_n);
++	n += pps_n;
++	if (header[sps + 1] == 100) {
++		avcc[n++] = 0xfd;
++		avcc[n++] = 0xf8;
++		avcc[n++] = 0xf8;
++		avcc[n++] = 0;
++	}
++	CFDataRef data = CFDataCreate(NULL, avcc, n);
++	const void *ak[] = { CFSTR("avcC") }, *av[] = { data };
++	CFDictionaryRef atoms = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	const void *xk[] = { CFSTR("SampleDescriptionExtensionAtoms"), CFSTR("FullRangeVideo") }, *xv[] = { atoms, full ? kCFBooleanTrue : kCFBooleanFalse };
++	CFDictionaryRef extensions = CFDictionaryCreate(NULL, xk, xv, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	OSStatus status = CreateFormat(e->session, 'avc1', e->width, e->height, extensions, &e->format);
++
++	CFRelease(extensions);
++	CFRelease(atoms);
++	CFRelease(data);
++	esay("%dx%d, %u pictures and %u bits a second, a key picture every %u, profile %u, %s range: format %d", e->width, e->height, o.fps, o.bitrate,
++	    o.gop, o.profile, full ? "full" : "video", (int)status);
++	return status;
++}
++
++static OSStatus
++start_session(void *encoder, void *session, CMVideoDimensions size)
++{
++	struct enc *e = DerivedStorage(GetCMBaseObject(encoder));
++	int32_t width = size.width, height = size.height;
++	int32_t formats[] = { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange };
++	CFNumberRef a = CFNumberCreate(NULL, kCFNumberSInt32Type, &formats[0]), b = CFNumberCreate(NULL, kCFNumberSInt32Type, &formats[1]);
++	CFNumberRef w = CFNumberCreate(NULL, kCFNumberSInt32Type, &width), h = CFNumberCreate(NULL, kCFNumberSInt32Type, &height);
++	const void *both[] = { a, b };
++	CFArrayRef list = CFArrayCreate(NULL, both, 2, &kCFTypeArrayCallBacks);
++	CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	const void *keys[] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey };
++	const void *values[] = { list, w, h, none };
++	CFDictionaryRef attributes = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	OSStatus status = SetPixelBufferAttributes(session, attributes);
++
++	e->session = session;
++	e->width = width;
++	e->height = height;
++	CFRelease(attributes);
++	CFRelease(none);
++	CFRelease(list);
++	CFRelease(a);
++	CFRelease(b);
++	CFRelease(w);
++	CFRelease(h);
++	esay("session %dx%d: attributes %d", width, height, (int)status);
++	return status;
++}
++
++static OSStatus
++encode_frame(void *encoder, void *frame, CVPixelBufferRef pb, CMTime pts, CMTime duration, CFDictionaryRef options, uint32_t *info)
++{
++	struct enc *e = DerivedStorage(GetCMBaseObject(encoder));
++	CFTypeRef force = options != NULL ? CFDictionaryGetValue(options, CFSTR("ForceKeyFrame")) : NULL;
++	struct hakios_enc_frame f = { .force_idr = force == kCFBooleanTrue, .room = ROOM, .bitrate = bitrate(e) };
++	OSStatus status = noErr;
++
++	if (info != NULL) {
++		*info = 0;
++	}
++	if (e->failed) {
++		return MALFUNCTION;
++	}
++	if (e->stream == NULL && (e->stream = malloc(ROOM * 2)) == NULL) {
++		return MALFUNCTION;
++	}
++	if (!e->open && (status = start_block(e, pb)) != noErr) {
++		e->failed = true;
++		return status;
++	}
++	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
++		return MALFUNCTION;
++	}
++	f.y = (uint64_t)(uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
++	f.uv = (uint64_t)(uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
++	f.y_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
++	f.uv_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
++	f.out = (uint64_t)(uintptr_t)e->stream;
++	int r = ioctl(e->fd, HAKIOS_ENC_FRAME, &f), error = errno;
++
++	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
++	if (r != 0) {
++		esay("picture %u: %s", e->n, strerror(error));
++		e->failed = error == EIO || error == ENXIO;
++		return MALFUNCTION;
++	}
++	/* start codes to lengths, in the second half of the buffer; parameter sets and delimiters are left out */
++	uint8_t *in = e->stream, *out = e->stream + ROOM;
++	uint32_t n = 0, at = 0, bytes = f.bytes;
++
++	while (at + 3 < bytes && !(in[at] == 0 && in[at + 1] == 0 && in[at + 2] == 1)) {
++		at++;
++	}
++	while (at + 3 < bytes) {
++		uint32_t from = at + 3, next = from, end;
++
++		for (;;) {
++			uint8_t *one = next + 2 < bytes ? memchr(in + next + 2, 1, bytes - next - 2) : NULL;
++
++			if (one == NULL) {
++				next = bytes;
++				break;
++			}
++			next = (uint32_t)(one - in) - 2;
++			if (in[next] == 0 && in[next + 1] == 0) {
++				break;
++			}
++			next++;
++		}
++		end = next;
++		while (end > from && in[end - 1] == 0) {
++			end--;
++		}
++		uint32_t kind = in[from] & 31, size = end - from;
++
++		if (size != 0 && kind != 7 && kind != 8 && kind != 9 && kind != 12 && n + 4 + size <= ROOM) {
++			out[n++] = (uint8_t)(size >> 24);
++			out[n++] = (uint8_t)(size >> 16);
++			out[n++] = (uint8_t)(size >> 8);
++			out[n++] = (uint8_t)size;
++			memcpy(out + n, in + from, size);
++			n += size;
++		}
++		at = next;
++	}
++	if (n == 0 || f.type == 0 || f.type == 4) {
++		return Emit(e->session, frame, noErr, 1u << 1, NULL);   /* kVTEncodeInfo_FrameDropped */
++	}
++	CMBlockBufferRef block = NULL;
++	CMSampleBufferRef sample = NULL;
++	CMSampleTimingInfo timing = { duration, pts, kCMTimeInvalid };
++	size_t size = n;
++
++	status = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, n, NULL, NULL, 0, n, kCMBlockBufferAssureMemoryNowFlag, &block);
++	if (status == noErr) {
++		status = CMBlockBufferReplaceDataBytes(out, block, 0, n);
++	}
++	if (status == noErr) {
++		status = CMSampleBufferCreate(NULL, block, true, NULL, NULL, e->format, 1, 1, &timing, 1, &size, &sample);
++	}
++	if (block != NULL) {
++		CFRelease(block);
++	}
++	if (status != noErr) {
++		return status;
++	}
++	if (f.type != 1) {
++		CFArrayRef list = CMSampleBufferGetSampleAttachmentsArray(sample, true);
++
++		if (list != NULL && CFArrayGetCount(list) > 0) {
++			CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(list, 0);
++
++			CFDictionarySetValue(d, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
++			CFDictionarySetValue(d, kCMSampleAttachmentKey_DependsOnOthers, kCFBooleanTrue);
++		}
++	}
++	e->n++;
++	e->bytes += n;
++	e->us += f.us_copy + f.us_block;
++	status = Emit(e->session, frame, noErr, 0, sample);
++	CFRelease(sample);
++	return status;
++}
++
++static OSStatus
++complete_frames(void *encoder, CMTime until)
++{
++	(void)encoder, (void)until;
++	return noErr;           /* each picture has come out by the time encode_frame returns */
++}
++
++static const char *const known[] = {
++	"AverageBitRate", "ExpectedFrameRate", "MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "ProfileLevel", "RealTime",
++	"AllowFrameReordering", "AllowTemporalCompression", "AllowOpenGOP", "H264EntropyMode", "DataRateLimits", "Quality", "MaxFrameDelayCount",
++	"ColorPrimaries", "TransferFunction", "YCbCrMatrix", "PrioritizeEncodingSpeedOverQuality", "MaximizePowerEfficiency", "SourceFrameCount",
++	"BaseLayerFrameRate", "ExpectedDuration",
++};
++
++static CFDictionaryRef
++supported(void)
++{
++	static CFDictionaryRef all;
++
++	if (all == NULL) {
++		CFMutableDictionaryRef m = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++		const void *k[] = { CFSTR("ReadWriteStatus") }, *v[] = { CFSTR("ReadWrite") };
++		CFDictionaryRef one = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++
++		for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
++			CFStringRef s = CFStringCreateWithCString(NULL, known[i], kCFStringEncodingUTF8);
++
++			CFDictionarySetValue(m, s, one);
++			CFRelease(s);
++		}
++		CFRelease(one);
++		all = m;
++	}
++	return all;
++}
++
++static OSStatus
++copy_supported(void *encoder, CFDictionaryRef *out)
++{
++	(void)encoder;
++	*out = CFRetain(supported());
++	return noErr;
++}
++
++static OSStatus
++copy_property(void *object, CFStringRef key, CFAllocatorRef allocator, void *out)
++{
++	struct enc *e = DerivedStorage(object);
++	CFTypeRef v = CFDictionaryGetValue(e->properties, key);
++
++	(void)allocator;
++	if (v == NULL && CFEqual(key, CFSTR("UsingHardwareAcceleratedVideoEncoder"))) {
++		v = kCFBooleanTrue;
++	}
++	*(CFTypeRef *)out = v != NULL ? CFRetain(v) : NULL;
++	return v != NULL || CFDictionaryContainsKey(supported(), key) ? noErr : NOT_SUPPORTED;
++}
++
++static OSStatus
++set_property(void *object, CFStringRef key, CFTypeRef value)
++{
++	struct enc *e = DerivedStorage(object);
++
++	if (!CFDictionaryContainsKey(supported(), key)) {
++		return NOT_SUPPORTED;
++	}
++	if (value != NULL) {
++		CFDictionarySetValue(e->properties, key, value);
++	} else {
++		CFDictionaryRemoveValue(e->properties, key);
++	}
++	return noErr;
++}
++
++static OSStatus
++invalidate(void *object)
++{
++	struct enc *e = DerivedStorage(object);
++
++	if (e->fd >= 0) {
++		if (e->n != 0) {
++			esay("the session ends: %u pictures, %llu bytes, %llu us each", e->n, e->bytes, e->us / e->n);
++		}
++		close(e->fd);
++		e->fd = -1;
++		e->failed = true;
++	}
++	return noErr;
++}
++
++static void
++finalize(void *object)
++{
++	struct enc *e = DerivedStorage(object);
++
++	invalidate(object);
++	if (e->format != NULL) {
++		CFRelease(e->format);
++	}
++	if (e->properties != NULL) {
++		CFRelease(e->properties);
++	}
++	free(e->stream);
++}
++
++static CFStringRef
++describe(void *object)
++{
++	return CFStringCreateWithFormat(NULL, NULL, CFSTR("<Exynos H.264 encoder %p>"), object);
++}
++
++static const struct {
++	uint64_t version;
++	size_t storage;
++	void *equal;
++	OSStatus (*invalidate)(void *);
++	void (*finalize)(void *);
++	CFStringRef (*describe)(void *);
++	OSStatus (*copy_property)(void *, CFStringRef, CFAllocatorRef, void *);
++	OSStatus (*set_property)(void *, CFStringRef, CFTypeRef);
++	void *barrier, *protocol;
++} base_class = { 1, sizeof(struct enc), NULL, invalidate, finalize, describe, copy_property, set_property, NULL, NULL };
++
++static const struct {
++	uint64_t version;
++	OSStatus (*start)(void *, void *, CMVideoDimensions);
++	OSStatus (*encode)(void *, void *, CVPixelBufferRef, CMTime, CMTime, CFDictionaryRef, uint32_t *);
++	OSStatus (*complete)(void *, CMTime);
++	OSStatus (*copy_supported)(void *, CFDictionaryRef *);
++	void *later[12];
++} encoder_class = { 1, start_session, encode_frame, complete_frames, copy_supported, { NULL } };
++
++static const struct { void *zero; const void *base, *derived; } vtable = { NULL, &base_class, &encoder_class };
++
++static OSStatus
++create(uint32_t codec, CFAllocatorRef allocator, void **out)
++{
++	void *object = NULL;
++	OSStatus status;
++	int fd = codec == 'avc1' ? open(ENC_DEV, O_RDWR | O_CLOEXEC) : -1;
++
++	if (fd < 0) {
++		esay("no block for an encoder: %s", strerror(errno));
++		return COULD_NOT_FIND;
++	}
++	status = DerivedCreate(allocator, &vtable, GetClassID(), &object);
++	if (status != noErr) {
++		close(fd);
++		return status;
++	}
++	struct enc *e = DerivedStorage(object);
++
++	memset(e, 0, sizeof(*e));
++	e->fd = fd;
++	e->properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	*out = object;
++	return noErr;
++}
++
++bool
++hakios_register_h264_encoder(void)
++{
++	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
++	void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_NOW | RTLD_GLOBAL);
++	int (*add)(uint32_t, CFDictionaryRef, void *);
++
++	if (access(ENC_DEV, F_OK) != 0 || access("/private/var/db/hakenc.off", F_OK) == 0 || vt == NULL || cm == NULL) {
++		return false;
++	}
++	GetClassID = dlsym(vt, "VTVideoEncoderGetClassID");
++	GetCMBaseObject = dlsym(vt, "VTVideoEncoderGetCMBaseObject");
++	SetPixelBufferAttributes = dlsym(vt, "VTEncoderSessionSetPixelBufferAttributes");
++	CreateFormat = dlsym(vt, "VTEncoderSessionCreateVideoFormatDescription");
++	Emit = dlsym(vt, "VTEncoderSessionEmitEncodedFrame");
++	DerivedCreate = dlsym(cm, "CMDerivedObjectCreate");
++	DerivedStorage = dlsym(cm, "CMBaseObjectGetDerivedStorage");
++	add = dlsym(vt, "VTRegisterVideoEncoderWithInfo");
++	if (GetClassID == NULL || GetCMBaseObject == NULL || SetPixelBufferAttributes == NULL || CreateFormat == NULL || Emit == NULL ||
++	    DerivedCreate == NULL || DerivedStorage == NULL || add == NULL) {
++		esay("something of VideoToolbox's is not where it was: no hardware encoder");
++		return false;
++	}
++	CFMutableDictionaryRef info = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	const struct { const char *key; CFTypeRef value; } entries[] = {
++		{ "kVTVideoEncoderList_EncoderID", CFSTR("org.scion.videoencoder.avc.exynos-mfc") },
++		{ "kVTVideoEncoderList_EncoderName", CFSTR("H.264 (Exynos MFC)") },
++		{ "kVTVideoEncoderList_IsHardwareAccelerated", kCFBooleanTrue },
++	};
++	int rating = 1000;
++	CFNumberRef r = CFNumberCreate(NULL, kCFNumberIntType, &rating);
++	CFStringRef *k;
++
++	for (unsigned i = 0; i < 3; i++) {
++		if ((k = dlsym(vt, entries[i].key)) != NULL) {
++			CFDictionarySetValue(info, *k, entries[i].value);
++		}
++	}
++	if ((k = dlsym(vt, "kVTVideoEncoder_Rating")) != NULL) {
++		CFDictionarySetValue(info, *k, r);
++	}
++	int status = add('avc1', info, (void *)create);
++
++	CFRelease(r);
++	CFRelease(info);
++	esay("the Exynos block's H.264 encoder registered (%d)", status);
++	return status == 0;
++}
+diff --git a/tools/ios27/camera/camera_flowtrace.c b/tools/ios27/camera/camera_flowtrace.c
+index 3ec243c0..f18e303f 100644
+--- a/tools/ios27/camera/camera_flowtrace.c
++++ b/tools/ios27/camera/camera_flowtrace.c
+@@ -98,7 +98,7 @@ sample_of(void *sb, char *out, size_t cap)
+ 
+ /* ---- every node output's samples, counted (called from camera27.c's -[BWNodeOutput emitSampleBuffer:]) ---------- */
+ 
+-#define FLOWS 64
++#define FLOWS 160
+ static struct flow {
+ 	Class node;
+ 	char output[48];
+@@ -116,7 +116,10 @@ flow_of(id output, bool *fresh)
+ 	Class c = node != nil ? object_getClass(node) : Nil;
+ 	char name[48];
+ 
+-	string_of(send0(output, "name"), name, sizeof(name));
++	char own[24], nn[40];
++	string_of(send0(output, "name"), own, sizeof(own));
++	string_of(node != nil ? send0(node, "name") : nil, nn, sizeof(nn));
++	snprintf(name, sizeof(name), "%.30s/%s", nn, own);
+ 	*fresh = false;
+ 	for (unsigned i = 0; i < nflows; i++) {
+ 		if (flows[i].node == c && strcmp(flows[i].output, name) == 0) {
+@@ -295,6 +298,37 @@ w_stitch_render(id self, SEL sel, void *sb, id input)
+ 	((void (*)(id, SEL, void *, id))o_stitch_render)(self, sel, sb, input);
+ }
+ 
++static IMP o_enqueue;
++static int
++w_enqueue(id self, SEL sel, id input, id delegate)
++{
++	{
++		char p[80], q[500] = "?";
++		id cfg = *(id *)((char *)(void *)self + 0x18);
++		text_of(send0(input, "portType"), p, sizeof(p));
++		id d = cfg ? send0(cfg, "sensorConfigurationsByPortType") : nil;
++		id k = d ? send0(d, "allKeys") : nil;
++		text_of(k, q, sizeof(q));
++		say("trace: flow: port type %s, the configurations' %s", p, q);
++	}
++	int r = ((int (*)(id, SEL, id, id))o_enqueue)(self, sel, input, delegate);
++	say("trace: flow: -[%s enqueueInputForProcessing:%s delegate:%s] -> %d", object_getClassName(self), input ? object_getClassName(input) : "nil", delegate ? object_getClassName(delegate) : "nil", r);
++	return r;
++}
++static IMP o_nodeerr;
++static void
++w_nodeerr(id self, SEL sel, id e)
++{
++	char what[400];
++	bool fresh;
++	pthread_mutex_lock(&flow_lock);
++	struct flow *f = flow_of(self, &fresh);
++	pthread_mutex_unlock(&flow_lock);
++	text_of(e, what, sizeof(what));
++	say("trace: flow: %s output %s NODE ERROR %s", f && f->node ? class_getName(f->node) : "?", f ? f->output : "?", what);
++	{ extern void hakios_camera_trace_callers(const char *, const char *); hakios_camera_trace_callers("node error", f ? f->output : "?"); }
++	((void (*)(id, SEL, id))o_nodeerr)(self, sel, e);
++}
+ static const struct wrap {
+ 	const char *class_name, *selector;
+ 	unsigned arguments;
+@@ -302,6 +336,8 @@ static const struct wrap {
+ 	IMP wrapper, *original;
+ } wraps[] = {
+ 	{ "BWNodeOutput", "emitDroppedSample:", 3, 'v', (IMP)w_dropped, &o_dropped },
++	{ "BWStillImageProcessorController", "enqueueInputForProcessing:delegate:", 4, 'i', (IMP)w_enqueue, &o_enqueue },
++	{ "BWNodeOutput", "emitNodeError:", 3, 'v', (IMP)w_nodeerr, &o_nodeerr },
+ 	{ "BWImageQueueSinkNode", "renderSampleBuffer:forInput:", 4, 'v', (IMP)w_iq_render, &o_iq_render },
+ 	{ "BWImageQueueSinkNode", "handleDroppedSample:forInput:", 4, 'v', (IMP)w_iq_drop, &o_iq_drop },
+ 	{ "BWRemoteQueueSinkNode", "renderSampleBuffer:forInput:", 4, 'v', (IMP)w_rq_render, &o_rq_render },
+@@ -332,6 +368,13 @@ scioncam_trace_flow(void)
+ 	unsigned wrapped = 0, tried = 0;
+ 
+ 	pthread_mutex_lock(&once_lock);
++	{
++		static bool listed; unsigned n = 0; Class k = objc_getClass("BWNodeOutput"); Method *all = k && !listed ? class_copyMethodList(k, &n) : NULL;
++		listed = listed || k; char l[700]; int at = 0;
++		for (unsigned i = 0; i < n; i++) { const char *q = sel_getName(method_getName(all[i])); if (strstr(q, "emit") || strstr(q, "rror")) at += snprintf(l + at, at < 640 ? 60 : 0, " %.58s", q); }
++		if (at) say("trace: BWNodeOutput:%s", l);
++		free(all);
++	}
+ 	for (size_t i = 0; i < sizeof(wraps) / sizeof(wraps[0]); i++) {
+ 		Class c;
+ 		Method m;
+diff --git a/tools/ios27/camera/camera_oslog.c b/tools/ios27/camera/camera_oslog.c
+index 311f2251..263421bb 100644
+--- a/tools/ios27/camera/camera_oslog.c
++++ b/tools/ios27/camera/camera_oslog.c
+@@ -30,7 +30,7 @@
+ #include <unistd.h>
+ #include "camera_oslog.h"
+ 
+-#define FILE_MAX        (8 << 20)
++#define FILE_MAX        (24 << 20)
+ #define CONSOLE_MAX     3000
+ 
+ static int file_fd = -1, console_fd = -1;
+@@ -312,6 +312,23 @@ hook_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf,
+ 	in_hook = 0;
+ }
+ 
++/* fig_log's way (CoreMedia, CMCapture): the text wanted back too; none is given (its callers take nil) */
++static char *
++hook_compose(uint32_t flags, char **message, char *own, size_t cap, void *dso, void *log, uint8_t type, const char *format,
++    uint8_t *buf, uint32_t size)
++{
++	(void)flags, (void)own, (void)cap;
++	if (message != NULL) {
++		*message = NULL;
++	}
++	if (strstr(format, "StillImageCoord") || strstr(format, "StillImageSampleBufferSink") || strstr(format, "QuickTimeMovie") || strstr(format, "FileCoordinator") || strstr(format, "VideoCompressor") || strstr(format, "AudioSource") || strstr(format, "MovieFile")) hook_impl(dso, log, type, format, buf, size);
++	if (own != NULL && cap > 0) {
++		own[0] = 0;
++		return own;
++	}
++	return strdup("-");
++}
++
+ static uint32_t *
+ writable_entry(const char *name, vm_address_t *first, vm_size_t *len)
+ {
+@@ -391,6 +408,7 @@ scioncam_oslog_start(const char *name, int level)
+ 	}
+ 	hooked = patch_entry("_os_log_impl", (void *)hook_impl) + patch_entry("_os_log_error_impl", (void *)hook_impl) +
+ 	    patch_entry("_os_log_fault_impl", (void *)hook_impl) + patch_entry("_os_log_debug_impl", (void *)hook_impl);
++	hooked += patch_entry("_os_log_send_and_compose_impl", (void *)hook_compose);
+ 	if (level >= 2 && hooked > 0) {
+ 		hooked += 10 * all_levels_on();
+ 	}
+diff --git a/tools/ios27/camera/camera_rotate.c b/tools/ios27/camera/camera_rotate.c
+new file mode 100644
+index 00000000..bd2760f3
+--- /dev/null
++++ b/tools/ios27/camera/camera_rotate.c
+@@ -0,0 +1,232 @@
++/*
++ * The preview's rotation (25 December 2026, the S9+). CMCapture's preview stitcher turns and scales each picture with
++ * VideoToolbox's VTPixelRotationSession; without Apple's scaler that is done in software. This says how long it takes
++ * (every 300th), and does the plain case itself.
++ */
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreGraphics/CGGeometry.h>
++#include <CoreVideo/CoreVideo.h>
++#include <IOSurface/IOSurfaceRef.h>
++#include <objc/runtime.h>
++#include <objc/message.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <mach/mach_time.h>
++void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
++#define say hakios_camera_say
++typedef int (*rotate_fn)(id, SEL, void *, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect, BOOL);
++static rotate_fn o_rotate;
++typedef void (*render_fn)(id, SEL, void *, void *);
++static render_fn o_render;
++static double ms_of(uint64_t t){static mach_timebase_info_data_t tb;if(!tb.denom)mach_timebase_info(&tb);return (double)t*tb.numer/tb.denom/1e6;}
++#include "rot.inc"
++#include <dispatch/dispatch.h>
++#include <dlfcn.h>
++#include <math.h>
++struct key { uint32_t rotation, fh, fv, sw, sh, sf, dw, dh, df; float part[4]; };
++struct pair { struct r_plane p[2]; };
++static void
++stripe(void *context, size_t i)
++{
++	const struct pair *j = context;
++	for (int n = 0; n < 2; n++) {
++		uint32_t h = j->p[n].dh;
++		r_rows(&j->p[n], (uint32_t)(h * i / 4), (uint32_t)(h * (i + 1) / 4));
++	}
++}
++/* the picture turned into its rectangle, black around it; both buffers locked here */
++static void
++turn(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, int way, bool video)
++{
++	struct pair j;
++	CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
++	CVPixelBufferLockBaseAddress(dst, 0);
++	for (int n = 0; n < 2; n++) {
++		uint8_t *d = CVPixelBufferGetBaseAddressOfPlane(dst, n);
++		size_t stride = CVPixelBufferGetBytesPerRowOfPlane(dst, n), W = CVPixelBufferGetWidth(dst), H = CVPixelBufferGetHeightOfPlane(dst, n);
++		uint32_t x = (uint32_t)dr.origin.x, y = (uint32_t)dr.origin.y >> n, w = (uint32_t)dr.size.width, h = (uint32_t)dr.size.height >> n;
++		int black = n ? 128 : video ? 16 : 0;
++		for (size_t r = 0; r < H; r++) {
++			if (r < y || r >= y + h) {
++				memset(d + r * stride, black, W);
++			} else {
++				memset(d + r * stride, black, x);
++				memset(d + r * stride + x + w, black, W - x - w);
++			}
++		}
++		j.p[n] = (struct r_plane){ CVPixelBufferGetBaseAddressOfPlane(src, n), CVPixelBufferGetBytesPerRowOfPlane(src, n),
++			(uint32_t)CVPixelBufferGetWidth(src) >> n, (uint32_t)CVPixelBufferGetHeight(src) >> n, d + y * stride + x, stride, w >> n, h, n + 1, way,
++			(float)sr.origin.x / (n + 1), (float)sr.origin.y / (n + 1), (float)sr.size.width / (n + 1), (float)sr.size.height / (n + 1) };
++	}
++	dispatch_apply_f(4, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &j, stripe);
++	CVPixelBufferUnlockBaseAddress(dst, 0);
++	CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
++}
++static CVPixelBufferRef
++like(CVPixelBufferRef pb)
++{
++	CFMutableDictionaryRef a = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks),
++	    e = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	CVPixelBufferRef out = NULL;
++	CFDictionarySetValue(a, kCVPixelBufferIOSurfacePropertiesKey, e);
++	CVPixelBufferCreate(NULL, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetPixelFormatType(pb), a, &out);
++	CFRelease(a), CFRelease(e);
++	if (out != NULL) {
++		CVBufferPropagateAttachments(pb, out);
++	}
++	return out;
++}
++/* VideoToolbox's own answer on a picture with no symmetry against each of the eight ways: the one that matches, or -1 */
++static int
++find_way(id self, SEL c, void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, BOOL black, bool video)
++{
++	CVPixelBufferRef s = like(src), d = like(dst), m = like(dst);
++	int best = -1;
++	double least[2] = { 1e9, 1e9 };
++	if (s == NULL || d == NULL || m == NULL) {
++		goto out;
++	}
++	CVPixelBufferLockBaseAddress(s, 0);
++	for (int n = 0; n < 2; n++) {
++		uint8_t *b = CVPixelBufferGetBaseAddressOfPlane(s, n);
++		size_t stride = CVPixelBufferGetBytesPerRowOfPlane(s, n), W = CVPixelBufferGetWidth(s) >> n, H = CVPixelBufferGetHeight(s) >> n;
++		for (size_t y = 0; y < H; y++) {
++			for (size_t x = 0; x < W; x++) {
++				double u = (double)x / W, v = (double)y / H;
++				if (n == 0) {
++					b[y * stride + x] = (uint8_t)(60 + 110 * u + 50 * v + 10 * sin(u * 19));
++				} else {
++					b[y * stride + 2 * x] = (uint8_t)(100 + 50 * u);
++					b[y * stride + 2 * x + 1] = (uint8_t)(100 + 50 * v);
++				}
++			}
++		}
++	}
++	CVPixelBufferUnlockBaseAddress(s, 0);
++	int r = o_rotate(self, c, session, s, sr, d, dr, black);
++	for (int way = 0; r == 0 && way < 8; way++) {
++		double e[2] = { 0, 0 };
++		turn(s, sr, m, dr, way, video);
++		CVPixelBufferLockBaseAddress(d, kCVPixelBufferLock_ReadOnly);
++		CVPixelBufferLockBaseAddress(m, kCVPixelBufferLock_ReadOnly);
++		for (int n = 0; n < 2; n++) {
++			const uint8_t *a = CVPixelBufferGetBaseAddressOfPlane(d, n), *b = CVPixelBufferGetBaseAddressOfPlane(m, n);
++			size_t as = CVPixelBufferGetBytesPerRowOfPlane(d, n), bs = CVPixelBufferGetBytesPerRowOfPlane(m, n), k = 0;
++			/* (inside the rectangle: round it, the kernel's transfer leaves the colours at 0, a dark green) */
++			for (size_t y = (size_t)dr.origin.y >> n; y < ((size_t)(dr.origin.y + dr.size.height) >> n); y += 7) {
++				for (size_t x = (size_t)dr.origin.x; x < (size_t)(dr.origin.x + dr.size.width); x += 5, k++) {
++					e[n] += abs(a[y * as + x] - b[y * bs + x]);
++				}
++			}
++			e[n] /= k;
++		}
++		CVPixelBufferUnlockBaseAddress(m, kCVPixelBufferLock_ReadOnly);
++		CVPixelBufferUnlockBaseAddress(d, kCVPixelBufferLock_ReadOnly);
++		if (e[0] + e[1] < least[0] + least[1]) {
++			least[0] = e[0], least[1] = e[1], best = way;
++		}
++	}
++	say("rotate: VideoToolbox's answer %d is way %d, %.2f and %.2f from it: %s", r, best, least[0], least[1], least[0] < 1.5 && least[1] < 1.5 ? "taken over" : "LEFT TO VIDEOTOOLBOX");
++	if (!(least[0] < 1.5 && least[1] < 1.5)) {
++		best = -1;
++	}
++out:
++	if (s) CVPixelBufferRelease(s);
++	if (d) CVPixelBufferRelease(d);
++	if (m) CVPixelBufferRelease(m);
++	return best;
++}
++static uint32_t
++property(void *session, CFStringRef key)
++{
++	static int (*copy)(void *, CFStringRef, CFAllocatorRef, void *);
++	CFTypeRef v = NULL;
++	uint32_t r = 0;
++	if (copy == NULL) {
++		copy = (int (*)(void *, CFStringRef, CFAllocatorRef, void *))dlsym(RTLD_DEFAULT, "VTSessionCopyProperty");
++	}
++	if (copy == NULL || copy(session, key, NULL, &v) != 0 || v == NULL) {
++		return 77;
++	}
++	r = CFGetTypeID(v) == CFBooleanGetTypeID() ? CFBooleanGetValue(v) : (uint32_t)CFHash(v);
++	CFRelease(v);
++	return r;
++}
++static int
++n_rotate(id self, SEL c, void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, BOOL black)
++{
++	static struct { struct key k; int way; } known[12];
++	static unsigned have, n;
++	static double sum;
++	uint64_t t = mach_absolute_time();
++	int r = 0, way = -1;
++	uint32_t sf = src ? CVPixelBufferGetPixelFormatType(src) : 0, df = dst ? CVPixelBufferGetPixelFormatType(dst) : 0;
++	size_t W = src ? CVPixelBufferGetWidth(src) : 0, H = src ? CVPixelBufferGetHeight(src) : 0, DW = dst ? CVPixelBufferGetWidth(dst) : 0, DH = dst ? CVPixelBufferGetHeight(dst) : 0;
++	uint32_t w = (uint32_t)dr.size.width, h = (uint32_t)dr.size.height, x = (uint32_t)dr.origin.x, y = (uint32_t)dr.origin.y;
++	bool video = sf == '420v';
++
++	if (session != NULL && sf == df && (video || sf == '420f') && sr.origin.x >= 0 && sr.origin.y >= 0 && sr.size.width >= 64 && sr.size.height >= 64 && sr.origin.x + sr.size.width <= W && sr.origin.y + sr.size.height <= H &&
++	    dr.origin.x == x && dr.origin.y == y && dr.size.width == w && dr.size.height == h && !((x | y | w | h | W | H) & 1) && x + w <= DW && y + h <= DH &&
++	    W <= 2240 && H <= 2240 && w <= 2240 && w >= 64 && h >= 64 && sr.size.width < 1.7 * w && sr.size.width < 1.7 * h && sr.size.height < 1.7 * w && sr.size.height < 1.7 * h && (black || (w == DW && h == DH))) {
++		struct key k = { property(session, CFSTR("Rotation")), property(session, CFSTR("FlipHorizontalOrientation")), property(session, CFSTR("FlipVerticalOrientation")),
++			(uint32_t)W, (uint32_t)H, sf, w, h, (uint32_t)(x << 16 | y),
++			{ (float)sr.origin.x, (float)sr.origin.y, (float)sr.size.width, (float)sr.size.height } };
++		unsigned i = 0;
++
++		while (i < have && memcmp(&known[i].k, &k, sizeof k) != 0) {
++			i++;
++		}
++		if (i == have && have < 12) {
++			known[i].k = k;
++			known[i].way = find_way(self, c, session, src, sr, dst, dr, black, video);
++			have++;
++		}
++		way = i < have ? known[i].way : -1;
++	}
++	if (way >= 0) {
++		turn(src, sr, dst, dr, way, video);
++		CVBufferPropagateAttachments(src, dst);
++	} else {
++		r = o_rotate(self, c, session, src, sr, dst, dr, black);
++	}
++	sum += ms_of(mach_absolute_time() - t);
++	if (++n % 300 == 0) {
++		say("rotate %u: %.1f ms each, way %d", n, sum / 300, way);
++		sum = 0;
++	}
++	return r;
++}
++static void
++n_render(id self, SEL c, void *sample, void *input)
++{
++	static unsigned n; static double sum, gap; static uint64_t last;
++	uint64_t t = mach_absolute_time();
++	if (last) gap += ms_of(t - last);
++	last = t;
++	o_render(self, c, sample, input);
++	sum += ms_of(mach_absolute_time() - t);
++	if (++n % 150 == 0) { say("stitcher node %u: %.1f ms each, one every %.1f ms", n, sum / 150, gap / 150); sum = gap = 0; }
++}
++void
++scioncam_rotate(void)
++{
++	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++	Class k = objc_getClass("BWPixelBufferTransferRenderer");
++	Method m = k != Nil ? class_getInstanceMethod(k, sel_registerName("doPixelRotationTransferWithSession:sourceBuffer:sourceRect:destinationBuffer:destinationRect:blackFillUnalignedEdges:")) : NULL;
++	pthread_mutex_lock(&lock);
++	if (o_rotate == NULL && m != NULL && method_getNumberOfArguments(m) == 8) {
++		o_rotate = (rotate_fn)method_getImplementation(m);
++		method_setImplementation(m, (IMP)n_rotate);
++		k = objc_getClass("BWPreviewStitcherNode");
++		m = k != Nil ? class_getInstanceMethod(k, sel_registerName("renderSampleBuffer:forInput:")) : NULL;
++		say("rotate: the preview's rotation watched; the stitcher node %s", m ? "too" : "not found");
++		if (m) { o_render = (render_fn)method_getImplementation(m); method_setImplementation(m, (IMP)n_render); }
++	}
++	pthread_mutex_unlock(&lock);
++}
++
++#include <unistd.h>
++void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
++#include "dump.inc"
+diff --git a/tools/ios27/camera/dump.inc b/tools/ios27/camera/dump.inc
+new file mode 100644
+index 00000000..75838ca0
+--- /dev/null
++++ b/tools/ios27/camera/dump.inc
+@@ -0,0 +1,40 @@
++/* every thread's call chain, unslid, to the console: for "where is it stuck" (only with the trace file) */
++#include <mach/mach.h>
++#include <mach-o/dyld.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include <dispatch/dispatch.h>
++extern intptr_t _dyld_get_image_slide(const struct mach_header *);
++void hakios_dump_threads(void)
++{
++	thread_act_array_t t; mach_msg_type_number_t n = 0;
++	Dl_info di; size_t len = 0;
++	extern const void *_dyld_get_shared_cache_range(size_t *);
++	uintptr_t base = (uintptr_t)_dyld_get_shared_cache_range(&len), slide = base - 0x180000000ul;
++	if (task_threads(mach_task_self(), &t, &n) != KERN_SUCCESS) return;
++	hakios_camera_say("dump: %u threads, slide %#lx", n, slide);
++	for (unsigned i = 0; i < n; i++) {
++		if (t[i] == mach_thread_self()) continue;
++		arm_thread_state64_t s; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
++		char line[512]; int at = 0; char name[64] = "";
++		uintptr_t pcs[34]; int k = 0;
++		pthread_t p = pthread_from_mach_thread_np(t[i]);
++		if (p) pthread_getname_np(p, name, sizeof(name));
++		if (thread_suspend(t[i]) != KERN_SUCCESS) continue;
++		if (thread_get_state(t[i], ARM_THREAD_STATE64, (thread_state_t)&s, &c) == KERN_SUCCESS) {
++			pcs[k++] = arm_thread_state64_get_pc(s); pcs[k++] = arm_thread_state64_get_lr(s);
++			uintptr_t fp = arm_thread_state64_get_fp(s), two[2]; vm_size_t got;
++			while (k < 34 && fp && !(fp & 7) && vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)two, &got) == KERN_SUCCESS && two[1]) {
++				pcs[k++] = two[1] & 0x7fffffffffull; if (two[0] <= fp) break; fp = two[0];
++			}
++		}
++		thread_resume(t[i]);
++		for (int j = 0; j < k && at < 480; j++) at += snprintf(line + at, sizeof(line) - at, " %lx", pcs[j] >= base && pcs[j] < base + len ? pcs[j] - slide : pcs[j]);
++		hakios_camera_say("dump %u (%s):%s", i, name, line);
++	}
++}
++void hakios_dump_later(void)
++{
++	if (access("/private/var/hakios/camera/trace", F_OK) != 0) return;
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ hakios_dump_threads(); });
++}
+diff --git a/tools/ios27/camera/rot.inc b/tools/ios27/camera/rot.inc
+new file mode 100644
+index 00000000..9121f02c
+--- /dev/null
++++ b/tools/ios27/camera/rot.inc
+@@ -0,0 +1,160 @@
++#include <arm_neon.h>
++#include <stdlib.h>
++#include <string.h>
++/*
++ * A plane turned (one of the eight ways) and scaled into a rectangle, between the four nearest: first the lines of the
++ * source that a line of the picture lies between are gathered turned (8 lines at a time, transposed), then blown up across
++ * and blended down, as camera_isp.c's quick preview. way: bit 0 the axes swapped, bit 1 the source's x reversed, bit 2 its y.
++ */
++struct r_cols { uint16_t base; uint8_t i0[8], i1[8], w0[8], w1[8]; };
++static void
++r_columns(struct r_cols *t, uint32_t out, uint32_t in, float from, float len)
++{
++	for (uint32_t g = 0; g < (out + 7) / 8; g++) {
++		uint32_t c[8];
++		for (uint32_t k = 0; k < 8; k++) {
++			uint32_t x = g * 8 + k < out ? g * 8 + k : out - 1;
++			float at = from + (x + 0.5f) * len / out - 0.5f, w;
++			c[k] = at < 0 ? 0 : (uint32_t)at;
++			c[k] = c[k] > in - 2 ? in - 2 : c[k];
++			w = at - c[k];
++			t[g].w1[k] = (uint8_t)((w < 0 ? 0 : w > 1 ? 1 : w) * 128 + 0.5f);
++			t[g].w0[k] = (uint8_t)(128 - t[g].w1[k]);
++		}
++		t[g].base = (uint16_t)c[0];
++		for (uint32_t k = 0; k < 8; k++) {
++			t[g].i0[k] = (uint8_t)(c[k] - c[0]);
++			t[g].i1[k] = (uint8_t)(c[k] - c[0] + 1);
++		}
++	}
++}
++static inline uint8x8_t
++r_across(const uint8_t *line, const struct r_cols *t)
++{
++	uint8x16_t s = vld1q_u8(line + t->base);
++	uint16x8_t v = vmull_u8(vqtbl1_u8(s, vld1_u8(t->i0)), vld1_u8(t->w0));
++	return vrshrn_n_u16(vmlal_u8(v, vqtbl1_u8(s, vld1_u8(t->i1)), vld1_u8(t->w1)), 7);
++}
++/* eight turned lines, from turned line `first' (a multiple of 8), each `tw' long, 'n' planes interleaved in the source and
++ * apart here: out[p][line * R_LINE] */
++enum { R_LINE = 2304 };
++static void
++r_gather(uint8_t *out[2], const uint8_t *src, size_t stride, uint32_t w, uint32_t h, int n, int way, uint32_t first)
++{
++	uint32_t tw = way & 1 ? h : w, th = way & 1 ? w : h, lines = th - first < 8 ? th - first : 8;
++
++	if (!(way & 1)) {
++		for (uint32_t l = 0; l < lines; l++) {
++			const uint8_t *s = src + (size_t)(way & 4 ? h - 1 - first - l : first + l) * stride;
++			for (uint32_t x = 0; x < tw; x++) {
++				uint32_t sx = way & 2 ? w - 1 - x : x;
++				for (int p = 0; p < n; p++) {
++					out[p][l * R_LINE + x] = s[sx * n + p];
++				}
++			}
++		}
++		return;
++	}
++	/* turned line L is the source's column L (or from its end), its x the source's line (or from the last) */
++	uint32_t at = way & 2 ? w - first - lines : first;      /* the leftmost of the source's columns wanted */
++	uint32_t x = 0;
++	if (lines == 8) {
++		for (; x + 8 <= tw; x += 8) {
++			uint8x8_t v[2][8];
++			for (int i = 0; i < 8; i++) {
++				const uint8_t *s = src + (size_t)(way & 4 ? h - 1 - x - i : x + i) * stride + (size_t)at * n;
++				if (n == 2) {
++					uint8x8x2_t two = vld2_u8(s);
++					v[0][i] = two.val[0];
++					v[1][i] = two.val[1];
++				} else {
++					v[0][i] = vld1_u8(s);
++				}
++			}
++			for (int p = 0; p < n; p++) {
++				uint8x8_t *a = v[p];
++				uint8x8x2_t t0 = vtrn_u8(a[0], a[1]), t1 = vtrn_u8(a[2], a[3]), t2 = vtrn_u8(a[4], a[5]), t3 = vtrn_u8(a[6], a[7]);
++				uint16x4x2_t u0 = vtrn_u16(vreinterpret_u16_u8(t0.val[0]), vreinterpret_u16_u8(t1.val[0])),
++				    u1 = vtrn_u16(vreinterpret_u16_u8(t0.val[1]), vreinterpret_u16_u8(t1.val[1])),
++				    u2 = vtrn_u16(vreinterpret_u16_u8(t2.val[0]), vreinterpret_u16_u8(t3.val[0])),
++				    u3 = vtrn_u16(vreinterpret_u16_u8(t2.val[1]), vreinterpret_u16_u8(t3.val[1]));
++				uint32x2x2_t z0 = vtrn_u32(vreinterpret_u32_u16(u0.val[0]), vreinterpret_u32_u16(u2.val[0])),
++				    z1 = vtrn_u32(vreinterpret_u32_u16(u1.val[0]), vreinterpret_u32_u16(u3.val[0])),
++				    z2 = vtrn_u32(vreinterpret_u32_u16(u0.val[1]), vreinterpret_u32_u16(u2.val[1])),
++				    z3 = vtrn_u32(vreinterpret_u32_u16(u1.val[1]), vreinterpret_u32_u16(u3.val[1]));
++				uint32x2_t c[8] = { z0.val[0], z1.val[0], z2.val[0], z3.val[0], z0.val[1], z1.val[1], z2.val[1], z3.val[1] };
++				for (int l = 0; l < 8; l++) {
++					vst1_u8(out[p] + (way & 2 ? 7 - l : l) * R_LINE + x, vreinterpret_u8_u32(c[l]));
++				}
++			}
++		}
++	}
++	for (; x < tw; x++) {
++		const uint8_t *s = src + (size_t)(way & 4 ? h - 1 - x : x) * stride;
++		for (uint32_t l = 0; l < lines; l++) {
++			uint32_t sx = way & 2 ? w - 1 - first - l : first + l;
++			for (int p = 0; p < n; p++) {
++				out[p][l * R_LINE + x] = s[sx * n + p];
++			}
++		}
++	}
++}
++struct r_plane { const uint8_t *src; size_t sstride; uint32_t w, h; uint8_t *dst; size_t dstride; uint32_t dw, dh; int n, way; float sx, sy, sw, sh; };      /* sx..sh: the part of the source shown */
++static void
++r_rows(const struct r_plane *p, uint32_t from, uint32_t to)
++{
++	uint32_t tw = p->way & 1 ? p->h : p->w, th = p->way & 1 ? p->w : p->h, groups = (p->dw + 7) / 8;
++	static __thread struct r_cols *t;
++	static __thread uint8_t *block, *line;
++	int64_t held[2] = { -1, -1 }, have[2] = { -1, -1 };
++
++	if (t == NULL) {
++		t = malloc(sizeof(*t) * (R_LINE / 8));
++		block = malloc(2 * 2 * 8 * R_LINE);
++		line = malloc(3 * (2 * R_LINE + 64));
++	}
++	/* the part along the turned axes */
++	float ax = p->way & 2 ? p->w - p->sx - p->sw : p->sx, ay = p->way & 4 ? p->h - p->sy - p->sh : p->sy;
++	float fx = p->way & 1 ? ay : ax, lx = p->way & 1 ? p->sh : p->sw, fy = p->way & 1 ? ax : ay, ly = p->way & 1 ? p->sw : p->sh;
++
++	r_columns(t, p->dw, tw, fx, lx);
++	for (uint32_t y = from; y < to; y++) {
++		float at = fy + (y + 0.5f) * ly / p->dh - 0.5f, f;
++		uint32_t c = at < 0 ? 0 : (uint32_t)at, bytes = p->dw * p->n;
++		uint8_t *L[2] = { line, line + 2 * R_LINE + 64 }, *o = line + 2 * (2 * R_LINE + 64);
++
++		c = c > th - 2 ? th - 2 : c;
++		f = at - c;
++		uint32_t w = (uint32_t)((f < 0 ? 0 : f > 1 ? 1 : f) * 128 + 0.5f);
++		for (uint32_t e = c; e <= c + 1; e++) {
++			uint32_t b = e / 8, slot = b & 1;
++			uint8_t *out[2] = { block + slot * 2 * 8 * R_LINE, block + (slot * 2 + 1) * 8 * R_LINE };
++
++			if (held[e & 1] == e) {
++				continue;
++			}
++			if (have[slot] != b) {
++				r_gather(out, p->src, p->sstride, p->w, p->h, p->n, p->way, b * 8);
++				have[slot] = b;
++			}
++			for (uint32_t g = 0; g < groups; g++) {
++				if (p->n == 2) {
++					uint8x8x2_t two = { { r_across(out[0] + (e & 7) * R_LINE, &t[g]), r_across(out[1] + (e & 7) * R_LINE, &t[g]) } };
++					vst2_u8(L[e & 1] + 16 * g, two);
++				} else {
++					vst1_u8(L[e & 1] + 8 * g, r_across(out[0] + (e & 7) * R_LINE, &t[g]));
++				}
++			}
++			held[e & 1] = e;
++		}
++		uint8x8_t w1 = vdup_n_u8((uint8_t)w), w0 = vdup_n_u8((uint8_t)(128 - w));
++		const uint8_t *a = L[c & 1], *b = L[(c + 1) & 1];
++
++		for (uint32_t x = 0; x < bytes; x += 16) {
++			uint8x16_t m = vld1q_u8(a + x), q = vld1q_u8(b + x);
++			vst1q_u8(o + x, vcombine_u8(vrshrn_n_u16(vmlal_u8(vmull_u8(vget_low_u8(m), w0), vget_low_u8(q), w1), 7),
++			    vrshrn_n_u16(vmlal_u8(vmull_u8(vget_high_u8(m), w0), vget_high_u8(q), w1), 7)));
++		}
++		memcpy(p->dst + (size_t)y * p->dstride, o, bytes);
++	}
++}
+diff --git a/tools/ios27/cmdline/star2lte-s9plus.txt b/tools/ios27/cmdline/star2lte-s9plus.txt
+new file mode 100644
+index 00000000..bcac9291
+--- /dev/null
++++ b/tools/ios27/cmdline/star2lte-s9plus.txt
+@@ -0,0 +1 @@
++lowmem=1 mfc=5 sbgl=0 sbmtl=1 ui31=1 sweetfb_lh=1702 wifi_pcie=6 brcmfmac=8 sbshot=0 sta_rejoin=3 sweetwdog=60 stargpu_mv=950 cam_s9=7 cam_s9_rear=1 cam_s9_tele=1 ufsroot=USERDATA sweetsurfdim=16777216 sweetfb_align=1 backlight=1 fb_pacing=1 pd_off=0 mif_dark=0 amp=3 ufsmulti=1 ufswait=1 bank2_mb=4056 sweetpanic=1
+diff --git a/tools/ios27/fullroot/steps.d/99-zs9plus.sh b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
+new file mode 100755
+index 00000000..19b6d6e3
+--- /dev/null
++++ b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
+@@ -0,0 +1,59 @@
++#!/bin/bash
++# 99-zs9plus.sh ROOT [undo] : what the Galaxy S9+ port adds to the root: its libraries, looksmgr (resolution, Liquid Glass, transparency,
++# motion) as a built-in application, four channels for the microphone, and the shared cache's small changes. Runs last.
++#   ENABLE_S9PLUS=0  off.   S9PLUS_SCREEN="828 1702" (default) or "1170 2406": the resolution of the first start.
++# The kernel of this repository names /usr/lib/s9sb.dylib and /usr/lib/kb.dylib by itself: a root without them does not reach the Home
++# screen with it. So a failure here always stops the build.
++set -euo pipefail
++. "$(cd "$(dirname "$0")/.." && pwd)/feature.sh"
++export STRICT=1
++feature_setup 99-zs9plus S9PLUS
++S9=$FEATURE_SK/tools/ios27/s9plus
++SIZE=${S9PLUS_SCREEN:-828 1702}
++LIBS="o o27 v mfc27 enc s9sb kb"
++VA=Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio; VAO=$((0x1f56e8))
++
++own() { [[ $EUID != 0 ]] || chown -R "$1" "$2"; }
++cache_dir() {
++	local d
++	for d in System/Library/Caches/com.apple.dyld private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld System/Cryptexes/OS/System/Library/Caches/com.apple.dyld; do
++		[[ -f $R/$d/dyld_shared_cache_arm64e.17 ]] && { echo "$R/$d"; return; }
++	done
++	feature_die "no shared cache on the root"
++}
++va_word() { # FROM TO : one instruction of VirtualAudio, the most input channels it takes (2 or 4)
++	local now; now=$(od -An -tx1 -j $VAO -N 4 "$R/$VA" | tr -d ' \n')
++	[[ $now == "$2" ]] && return
++	[[ $now == "$1" ]] || feature_die "VirtualAudio+0x1f56e8 holds $now, not $1: another build of iOS?"
++	printf "$(sed 's/../\\x&/g' <<<"$2")" | dd of="$R/$VA" bs=1 seek=$VAO conv=notrunc 2>/dev/null
++}
++feature_inputs() { feature_have_sdk || feature_die "no Xcode with the iPhoneOS SDK: set DEVELOPER_DIR"; }
++
++feature_apply() {
++	[[ $SIZE == "828 1702" || $SIZE == "1170 2406" ]] || feature_die "S9PLUS_SCREEN is '828 1702' or '1170 2406'"
++	local c l; c=$(cache_dir)
++	python3 "$S9/cache-patches.py" "$c" --check
++	feature_build bash "$S9/build.sh" "$FEATURE_OUT"
++	for l in $LIBS; do feature_put "$FEATURE_OUT/$l.dylib" "$R/usr/lib/$l.dylib" 0755; done
++	feature_uninject /usr/lib/mfc27.dylib          # 95-video.sh's record, where there is one: v.dylib loads it
++	feature_inject /usr/lib/o.dylib backboardd
++	feature_inject /usr/lib/v.dylib videocodecd
++	rm -rf "$R/Applications/looksmgr.app"; cp -R "$FEATURE_OUT/looksmgr.app" "$R/Applications/"; own 0:0 "$R/Applications/looksmgr.app"
++	chmod -R u=rwX,go=rX "$R/Applications/looksmgr.app"
++	install -d -m 0755 "$R/private/var/db"
++	echo "$SIZE" > "$R/private/var/db/hakios-screen"; chmod 0644 "$R/private/var/db/hakios-screen"
++	own 501:501 "$R/private/var/db/hakios-screen"  # looksmgr runs as mobile and writes this file
++	va_word 48008052 88008052
++	python3 "$S9/cache-patches.py" "$c"
++	feature_say "done: screen $SIZE, looksmgr in /Applications"
++}
++feature_undo() {
++	local l
++	python3 "$S9/cache-patches.py" "$(cache_dir)" --undo
++	va_word 88008052 48008052
++	feature_uninject /usr/lib/v.dylib; feature_uninject /usr/lib/o.dylib
++	for l in $LIBS; do rm -f "$R/usr/lib/$l.dylib"; done
++	rm -rf "$R/Applications/looksmgr.app" "$R/private/var/db/hakios-screen"
++	feature_say "undone (90-sensors.sh and 95-video.sh put their own libraries back when run again)"
++}
++feature_main "$@"
+diff --git a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
+index 28227206..0558fac4 100644
+--- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
++++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
+@@ -210,6 +210,8 @@ @interface NBTexture : NBObject
+ @property(nonatomic,strong) NBTexture *turnedTarget;
+ @property(nonatomic) NSUInteger turn;
+ @property(nonatomic) IOSurfaceRef turnedSurface;
++@property(nonatomic,strong) NBTexture *turnedReading;   // the picture upright, as CoreAnimation's coordinates read it (glass, blur); made at the first need
++@property(nonatomic) BOOL readingStale;                 // drawn into since that copy
+ // Metal's swizzle (MTLTextureSwizzleChannels as four bytes, red's lowest), 0 for the identity: what -swizzle reports
+ @property(nonatomic) uint32_t swizzleWord;
+ @end
+@@ -1092,6 +1094,23 @@ - (void)refuse:(NSString *)what;
+ - (void)noteTurned:(NBTexture *)texture;
+ @end
+ static void sweetEncodeTurns(NBCommandBuffer *commandBuffer);
++static void sweetEncodeReading(NBCommandBuffer *commandBuffer,NBTexture *into);
++static thread_local bool tTurning;      // a turning pass is being encoded: it reads the picture as drawn
++static __weak NBTexture *gTurnedLast;   // the turned picture drawn into last
++// What a shader reads through a turned texture
++static id<MTLTexture> sweetTurnedRead(id<MTLTexture> texture) {
++ if(tTurning)return texture;
++ NBTexture *t=(NBTexture *)texture,*root=t;
++ while(root && !root.turnedTarget)root=(NBTexture *)root.parent;
++ if(!root || !root.turnedReading)return texture;
++ if(t.pixelFormat==root.pixelFormat)return (id<MTLTexture>)root.turnedReading;
++ static char key;
++ @synchronized(t) {
++  id<MTLTexture> view=objc_getAssociatedObject(t,&key);
++  if(!view){view=[(id<MTLTexture>)root.turnedReading newTextureViewWithPixelFormat:t.pixelFormat];if(view)objc_setAssociatedObject(t,&key,view,OBJC_ASSOCIATION_RETAIN);}
++  return view?view:(id<MTLTexture>)root.turnedReading;
++ }
++}
+ @interface NBEncoder : NBObject
+ @property(nonatomic) NmbEncoder *handle;
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+@@ -1188,6 +1207,7 @@ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)
+  if(_refused)return;
+  if(_passLog && stage!=1)passLogTex(_passLog,(unsigned)index,texture);
+  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
++ if(texture && gTurnedLast){id<MTLTexture> read=sweetTurnedRead(texture);if(read!=texture){[_commandBuffer.resourceOwners addObject:texture];texture=read;}}
+  if(texture)[_commandBuffer.resourceOwners addObject:texture];
+  sweetDrawNoteTexture(self,stage,index,texture);
+  if(texture && [(NBTexture *)texture surface]) {
+@@ -1665,23 +1685,43 @@ - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level
+  gTurnPipelines[key]=state;
+  return state;
+ }
++static void sweetTurnPass(NBCommandBuffer *commandBuffer,NBTexture *picture,NBTexture *target,NSUInteger turn) {
++ id<MTLRenderPipelineState> state=sweetTurnPipeline(target.pixelFormat,turn);
++ if(!state){[commandBuffer refuse:@"turned texture: no pipeline"];return;}
++ MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
++ pass.colorAttachments[0].texture=(id<MTLTexture>)target;
++ pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
++ const bool outer=tTurning;tTurning=true;
++ id<MTLRenderCommandEncoder> encoder=[(id<MTLCommandBuffer>)commandBuffer renderCommandEncoderWithDescriptor:pass];
++ [encoder setRenderPipelineState:state];
++ [encoder setFragmentTexture:(id<MTLTexture>)picture atIndex:0];
++ [encoder setFragmentSamplerState:gTurnSampler atIndex:0];
++ [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++ [encoder endEncoding];
++ tTurning=outer;gTurnPasses++;
++}
++// Before a pass that draws into something else (`into`, nil: a compute pass): the picture as it stands, for that pass to read
++static void sweetEncodeReading(NBCommandBuffer *commandBuffer,NBTexture *into) {
++ NBTexture *picture=gTurnedLast;
++ if(!picture || !picture.readingStale || tTurning || commandBuffer.encodeFailure || commandBuffer.committed)return;
++ while(into && [(id)into isKindOfClass:[NBTexture class]] && into!=picture)into=(NBTexture *)into.parent;
++ if(into==picture)return;
++ if(!picture.turnedReading) {
++  id<MTLTexture> t=(id<MTLTexture>)picture;const bool quarter=(picture.turn&1)!=0;
++  MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:quarter?t.height:t.width height:quarter?t.width:t.height mipmapped:NO];
++  d.storageMode=MTLStorageModePrivate;d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
++  NBTexture *made=(NBTexture *)[(id<MTLDevice>)gDeviceObject newTextureWithDescriptor:d];
++  if(!made)return;
++  made.noRecycle=YES;picture.turnedReading=made;
++ }
++ picture.readingStale=NO;
++ sweetTurnPass(commandBuffer,picture,picture.turnedReading,picture.turn==2?2:4-picture.turn);
++}
+ // Before the commit: each turned texture this buffer may have written goes into its surface.
+ static void sweetEncodeTurns(NBCommandBuffer *commandBuffer) {
+  NSSet *turned=[commandBuffer.turned copy];[commandBuffer.turned removeAllObjects];
+  for(NBTexture *picture in turned) {
+-  NBTexture *target=picture.turnedTarget;
+-  id<MTLRenderPipelineState> state=sweetTurnPipeline(target.pixelFormat,picture.turn);
+-  if(!state){[commandBuffer refuse:@"turned texture: no pipeline"];return;}
+-  MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+-  pass.colorAttachments[0].texture=(id<MTLTexture>)target;
+-  pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+-  id<MTLRenderCommandEncoder> encoder=[(id<MTLCommandBuffer>)commandBuffer renderCommandEncoderWithDescriptor:pass];
+-  [encoder setRenderPipelineState:state];
+-  [encoder setFragmentTexture:(id<MTLTexture>)picture atIndex:0];
+-  [encoder setFragmentSamplerState:gTurnSampler atIndex:0];
+-  [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+-  [encoder endEncoding];
+-  gTurnPasses++;
++  sweetTurnPass(commandBuffer,picture,picture.turnedTarget,picture.turn);
+  }
+  [commandBuffer.turned removeAllObjects];      // (the pass above reads the picture: it is not a new write of it)
+ }
+@@ -1710,6 +1750,7 @@ - (void)noteTurned:(NBTexture *)texture {
+   if(!root.turnedTarget)continue;
+   if(!_turned)_turned=[NSMutableSet set];
+   [_turned addObject:root];
++  root.readingStale=YES;gTurnedLast=root;
+   return;
+  }
+ }
+@@ -1743,6 +1784,12 @@ - (NSMutableDictionary *)userDictionary {@synchronized(self){if(!_userDict)_user
+ // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
+ - (CFTimeInterval)kernelStartTime {return 0;}
+ - (CFTimeInterval)kernelEndTime {return 0;}
++- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)done {
++ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{[(id<MTLCommandBuffer>)self waitUntilCompleted];if(done)done((id<MTLCommandBuffer>)self);});
++}
++- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)done {
++ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{[self waitUntilScheduled];if(done)done((id<MTLCommandBuffer>)self);});
++}
+ - (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
+ - (CFTimeInterval)GPUStartTime {return nmb_command_buffer_gpu_time(_handle,false);}
+ - (CFTimeInterval)GPUEndTime {return nmb_command_buffer_gpu_time(_handle,true);}
+@@ -1758,6 +1805,7 @@ - (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)
+  return encoder;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
++ if(gTurnedLast)sweetEncodeReading(self,nil);
+  return [self encoder:[NBComputeEncoder new] handle:self.committed?nullptr:nmb_compute_encoder_new(_handle) what:@"computeCommandEncoder"];
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
+@@ -1782,6 +1830,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(d
+ - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:d];nbAppPresentTiming();}];}
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+  NmbRenderPassDescriptor pass={};
++ if(gTurnedLast)sweetEncodeReading(self,(NBTexture *)d.colorAttachments[0].texture);
+  unsigned extendedRangeColors=0;
+  {
+   id<MTLTexture> first=d.colorAttachments[0].texture;
+@@ -2678,6 +2727,14 @@ - (void)doesNotRecognizeSelector:(SEL)selector {
+  NmbEvent *handle=nmb_event_new(gDevice,false);if(!handle)return nil;
+  NBEvent *event=[NBEvent new];event.handle=handle;return (id<MTLEvent>)event;
+ }
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
++ static dispatch_once_t once;
++ dispatch_once(&once,^{if(gMissing)gMissing("NBDevice","newArgumentEncoderWithArguments: (nil)");});
++ return nil;
++}
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)binding {return nil;}
++- (id)newIndirectArgumentBufferLayoutWithStructType:(id)type {return nil;}
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {return nil;}
+ - (id<MTLSharedEvent>)newSharedEvent {
+  NmbEvent *handle=nmb_event_new(gDevice,true);if(!handle)return nil;
+  NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
+diff --git a/tools/ios27/s9plus/build.sh b/tools/ios27/s9plus/build.sh
+new file mode 100755
+index 00000000..9ceca29e
+--- /dev/null
++++ b/tools/ios27/s9plus/build.sh
+@@ -0,0 +1,28 @@
++#!/bin/bash
++# tools/ios27/s9plus/build.sh OUT: the S9+'s own libraries and looksmgr, built with the builder's Xcode (DEVELOPER_DIR) into OUT.
++#   o.dylib     backboardd: the GPU driver's two threads at the compositor's priority; loads o27.dylib
++#   o27.dylib   backboardd: the orientation from the accelerometer (tools/ios27/sensors/orientation.c)
++#   v.dylib     videocodecd: shown pictures stay held long enough; loads mfc27.dylib (decoder) and enc.dylib (encoder)
++#   s9sb.dylib  SpringBoard; kb.dylib  apps with a keyboard (both inserted by the kernel itself)
++#   looksmgr.app and looksmgr.ipa
++set -euo pipefail
++H=$(cd "$(dirname "$0")" && pwd); T=$H/..; O=${1:?usage: build.sh OUT}; mkdir -p "$O"; O=$(cd "$O" && pwd)
++MFC=$T/../../drivers/media/mfc
++cc() { xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 "$@"; }
++lib() { local n=$1; shift; cc -dynamiclib -Wl,-not_for_dyld_shared_cache -install_name "/usr/lib/$n.dylib" -o "$O/$n.dylib" "$@"; codesign -f -s - --pagesize 4096 "$O/$n.dylib" 2>/dev/null; }
++APPLE="-framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework Accelerate"
++lib o27 -framework CoreFoundation -lobjc "$T/sensors/orientation.c"
++lib o "$H/gpupri.c" -Wl,-needed_library,"$O/o27.dylib"
++sh "$T/video/build.sh" "$O" >/dev/null
++lib v "$H/vq.c" -Wl,-needed_library,"$O/mfc27.dylib"
++lib enc -I"$MFC" -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface "$T/camera/camera_encode.c" "$H/enc_init.c"
++# shellcheck disable=SC2086
++lib s9sb -fobjc-arc -w $APPLE "$H/s9sb.m"
++# shellcheck disable=SC2086
++lib kb -fobjc-arc -w $APPLE "$H/kb.m"
++A=$O/looksmgr.app; rm -rf "$A" "$O/Payload" "$O/looksmgr.ipa"; mkdir -p "$A"
++cp "$H/looksmgr/Info.plist" "$H"/looksmgr/Icon@*.png "$A/"
++cc -fobjc-arc -framework UIKit -framework Foundation -o "$A/looksmgr" "$H/looksmgr/main.m"
++codesign -f -s - --pagesize 4096 --entitlements "$H/looksmgr/ent.plist" "$A" 2>/dev/null
++mkdir "$O/Payload"; cp -R "$A" "$O/Payload/"; (cd "$O" && COPYFILE_DISABLE=1 zip -qrX looksmgr.ipa Payload); rm -rf "$O/Payload"
++(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib s9sb.dylib kb.dylib looksmgr.ipa)
+diff --git a/tools/ios27/s9plus/cache-patches.py b/tools/ios27/s9plus/cache-patches.py
+new file mode 100755
+index 00000000..4326c939
+--- /dev/null
++++ b/tools/ios27/s9plus/cache-patches.py
+@@ -0,0 +1,43 @@
++#!/usr/bin/env python3
++"""cache-patches.py CACHE_DIR [--check | --undo] : single-instruction changes in the iOS 27.2.1 (24B156) shared cache, in place.
++Every word is compared with the one expected first; if any differs nothing at all is written."""
++import sys
++from pathlib import Path
++A='dyld_shared_cache_arm64e'
++P=[ # (what, subfile, file offset, Apple's word, ours)
++  # AVCaptureDevice setVideoZoomFactor: out of range is logged and ignored, not thrown (Magnifier)
++  ('zoom-soft','.11',0x5d72c68,0x350010a0,0xd503201f),
++  # UIImage(resource:): a picture that isn't in the app's catalog is nothing, not a trap (Journal)
++  ('image-soft','.01',0x5ef8030,0xb4000394,0xd503201f),
++  # SpringBoardHome: icons and widgets are not taken down at every page change
++  ('icons-keep','.17',0x5a230f8,0xb40000e0,0xd503201f),
++  # SpringBoardHome sweepsSecondHand: NO, the Clock icon ticks once a second (as in Low Power Mode) and the Home rests
++  ('clock-tick','.17',0x5bcd64c,0x52000280,0x52800000),
++  # SBIconView setContentVisibility: always 0 (visible): a widget is not taken down and rebuilt in the middle of a page swipe
++  ('icons-visible','.17',0x5a11534,0xeb09005f,0xd2800002),
++  ('icons-visible','.17',0x5a11538,0x54000340,0xb4000349),
++  # widget container _updateEffectivePresentationMode: always 2 (live), never the snapshot and its rebuild
++  ('widgets-live','.17',0x5c9a818,0x9a890114,0xaa0803f4),
++  # SpringBoard: the telephony daemon is asked for every 30 s, not every second (each try reset the idle timer)
++  ('tel-retry','.36',0x6f64fbc,0x1e6e1000,0x1e67d000),
++  # MediaToolbox PKDGetSystemCPC: an error at once (its callers go on without it) instead of waiting for lskdd (FairPlay), which never starts here: mediaplaybackd was killed for it and the App Store's animated covers froze
++  ('no-cpc','.05',0x71dcf08,0x97ec740b,0x12800000),
++  # QuartzCore's own row alignment (layer stores): 64, what this GPU draws into
++  ('row-64','.25.dylddata',0xbde4ed0,0x00000020,0x00000040),
++  # CGBitmapGetAlignedBytesPerRow: 64, not 32: UIKit's render buffers (every snapshot, the app switcher's background) at a row this GPU draws into
++  ('cgrow-64','.01',0x3891ce0,0x91007c08,0x9100fc08),
++  ('cgrow-64','.01',0x3891ce4,0x927be900,0x927ae500),
++]
++args=[a for a in sys.argv[1:] if not a.startswith('--')]
++if len(args)!=1 or set(sys.argv[1:])-set(args)-{'--check','--undo'}: raise SystemExit(__doc__)
++d=Path(args[0]); undo='--undo' in sys.argv; todo=[]
++for name,sub,off,old,new in P:
++    f=d/(A+sub); want,put=(new,old) if undo else (old,new)
++    with open(f,'rb') as h: h.seek(off); now=int.from_bytes(h.read(4),'little')
++    if now==put: print(f'{name}: already so'); continue
++    if now!=want: raise SystemExit(f'{name}: {f.name}+{off:#x} holds {now:#010x}, not {want:#010x}: another build of iOS? nothing written')
++    todo.append((f,off,put,name))
++if '--check' in sys.argv: print(f'{len(todo)} words would change'); raise SystemExit(0)
++for f,off,put,name in todo:
++    with open(f,'r+b') as h: h.seek(off); h.write(put.to_bytes(4,'little'))
++    print(f'{name}: written')
+diff --git a/tools/ios27/s9plus/enc_init.c b/tools/ios27/s9plus/enc_init.c
+new file mode 100644
+index 00000000..a2b932ef
+--- /dev/null
++++ b/tools/ios27/s9plus/enc_init.c
+@@ -0,0 +1,12 @@
++/* enc.dylib: the Exynos H.264 encoder for the apps, whose compression sessions live in videocodecd. vq.dylib loads it. */
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++bool hakios_register_h264_encoder(void);
++__attribute__((constructor)) static void enc_init(void)
++{
++	const char *n = getprogname();
++	if (n != NULL && (strcmp(n, "videocodecd") == 0 || strcmp(n, "vtenct") == 0)) {
++		hakios_register_h264_encoder();
++	}
++}
+diff --git a/tools/ios27/s9plus/gpupri.c b/tools/ios27/s9plus/gpupri.c
+new file mode 100644
+index 00000000..dcc71313
+--- /dev/null
++++ b/tools/ios27/s9plus/gpupri.c
+@@ -0,0 +1,33 @@
++// pri.c (24/12): backboardd's two Mali driver threads (one submits the GPU's jobs, one collects their end) ran at priority 31, under
++// every app in front (47) and under the compositor's own drawing thread (54), which waits for them. Here they get 54, fixed.
++// Interposes pthread_create; the threads are told by the driver's file and the offset of their first function (cache54.dylib).
++// /private/var/db/gpupri.off: as before (read when backboardd starts). Built by build.sh
++#include <stdint.h>
++typedef void *P;
++extern int open(const char *, int, ...);extern int close(int);extern long write(int, const void *, unsigned long);extern int snprintf(char *, unsigned long, const char *, ...);
++struct di { const char *f;P b;const char *s;P a; };struct sp { int pri;char o[4]; };
++extern int dladdr(const void *, struct di *);extern int pthread_create(P *, const P, P (*)(P), P);extern int pthread_setname_np(const char *);
++extern P pthread_self(void);extern int pthread_setschedparam(P, int, const struct sp *);extern P malloc(unsigned long);extern void free(P);
++struct st { P (*f)(P);P x;unsigned long off; };
++static int is_off(void) { int f = open("/private/var/db/gpupri.off", 0);if (f >= 0) close(f);return f >= 0; }
++static P begin(P p) {
++	struct st s = *(struct st *)p;char n[40];free(p);snprintf(n, sizeof n, "mali +%lx", s.off);pthread_setname_np(n);
++	if ((s.off == 0x32bf0 || s.off == 0x32f88 /* cache54, 56 */ || s.off == 0x330ec || s.off == 0x33484 /* cache57 */) && !is_off()) {
++		struct sp q = { 54 };int e = pthread_setschedparam(pthread_self(), 2, &q);char b[80];
++		int c = open("/dev/console", 1 | 0x20000 | 4);if (c >= 0) { write(c, b, snprintf(b, sizeof b, "SCIONPRI: %s at 54 (%d)\n", n, e));close(c); }
++	}
++	return s.f(s.x);
++}
++static int mine(P *t, const P a, P (*f)(P), P x) {
++	struct di d = { 0 };
++	if (dladdr((P)f, &d) && d.f) {
++		const char *e = d.f, *w = "libmali_metal.dylib";while (*e) e++;while (e > d.f && e[-1] != '/') e--;
++		while (*w && *e == *w) e++, w++;
++		if (!*w && !*e) {
++			struct st *s = malloc(sizeof *s);
++			if (s) { *s = (struct st){ f, x, (unsigned long)((char *)f - (char *)d.b) };int r = pthread_create(t, a, begin, s);if (r) free(s);return r; }
++		}
++	}
++	return pthread_create(t, a, f, x);
++}
++__attribute__((used, section("__DATA,__interpose"))) static struct { P a, b; } I[] = { { (P)mine, (P)pthread_create } };
+diff --git a/tools/ios27/s9plus/kb.m b/tools/ios27/s9plus/kb.m
+new file mode 100644
+index 00000000..beb4c066
+--- /dev/null
++++ b/tools/ios27/s9plus/kb.m
+@@ -0,0 +1,49 @@
++// kb.dylib: the keyboard of every app, quicker to come up. Its paddings (iPhone model, safe area, mode) are asked for dozens of times per layout and each time the keyboard's window is looked for from scratch: a fifth of the time to open it.
++// Kept for the keyboard, window, size, safe area and orientation they were worked out for, and for no longer than one turn of the run loop.
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++#import <objc/message.h>
++#import <QuartzCore/QuartzCore.h>
++#include <unistd.h>
++#ifdef LOG
++static unsigned asked,kept;static double spent;
++#endif
++typedef UIEdgeInsets (*Pad)(id,SEL,NSInteger,id);
++typedef struct{__unsafe_unretained id win;CGSize size;double safe;NSInteger o,style;NSUInteger turn;id mode;UIEdgeInsets v;}Memo;
++static Memo M[2][6];static Pad o_pad[2];static NSUInteger turn=1;static Class KB;static int depth;
++static UIEdgeInsets get(int w,id s,SEL c,NSInteger o,id mode){
++	if(!NSThread.isMainThread||depth)return o_pad[w](s,c,o,mode);
++	UIView *k=((id(*)(id,SEL))objc_msgSend)(KB,sel_registerName("activeKeyboard"));UIWindow *win=k.window;CGSize z=win.bounds.size;double b=win.safeAreaInsets.bottom;NSInteger st=k?k.traitCollection.userInterfaceStyle:0;
++	Memo *f=0;for(int i=0;i<6;i++){Memo *m=&M[w][i];if(m->turn==turn&&m->win==win&&m->o==o&&m->style==st&&m->safe==b&&CGSizeEqualToSize(m->size,z)&&(m->mode==mode||[m->mode isEqual:mode])){
++#ifdef LOG
++		kept++;
++#endif
++		return m->v;}if(m->turn!=turn)f=m;}
++#ifdef LOG
++	asked++;double t=CACurrentMediaTime();
++#endif
++	depth++;UIEdgeInsets v=o_pad[w](s,c,o,mode);depth--;
++#ifdef LOG
++	spent+=CACurrentMediaTime()-t;
++#endif
++	if(!f)f=&M[w][0];*f=(Memo){win,z,b,o,st,turn,mode,v};return v;
++}
++static UIEdgeInsets n0(id s,SEL c,NSInteger o,id m){return get(0,s,c,o,m);}
++static UIEdgeInsets n1(id s,SEL c,NSInteger o,id m){return get(1,s,c,o,m);}
++__attribute__((constructor)) static void start(void){
++	if(access("/private/var/db/kb.off",0)==0)return;
++	Class k=objc_getClass("UIKeyboardImpl");KB=objc_getClass("UIKeyboard");if(!k||!KB||!class_getClassMethod(KB,sel_registerName("activeKeyboard")))return;
++	const char *n[2]={"deviceSpecificPaddingForInterfaceOrientation:inputMode:","deviceSpecificStaticHitBufferForInterfaceOrientation:inputMode:"};IMP f[2]={(IMP)n0,(IMP)n1};int got=0;
++	for(int i=0;i<2;i++){Method m=class_getClassMethod(k,sel_registerName(n[i]));const char *t=m?method_getTypeEncoding(m):"none";
++#ifdef LOG
++		fprintf(stderr,"kb: %s %s\n",n[i],t);
++#endif
++		if(m&&!strncmp(t,"{UIEdgeInsets=dddd}",19)){o_pad[i]=(Pad)method_setImplementation(m,f[i]);got++;}}
++	if(!got)return;
++	CFRunLoopObserverRef r=CFRunLoopObserverCreateWithHandler(0,kCFRunLoopBeforeWaiting|kCFRunLoopAfterWaiting|kCFRunLoopBeforeTimers,true,-3000000,^(CFRunLoopObserverRef a,CFRunLoopActivity b){turn++;
++#ifdef LOG
++		if(asked+kept>40){FILE *l=fopen([NSTemporaryDirectory() stringByAppendingString:@"kb.log"].UTF8String,"a");if(l){fprintf(l,"%.3f %s asked %u kept %u, %.1f ms\n",CACurrentMediaTime(),getprogname(),asked,kept,spent*1e3);fclose(l);}asked=kept=0;spent=0;}
++#endif
++	});
++	CFRunLoopAddObserver(CFRunLoopGetMain(),r,kCFRunLoopCommonModes);
++}
+diff --git a/tools/ios27/s9plus/looksmgr/Icon@2x.png b/tools/ios27/s9plus/looksmgr/Icon@2x.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2de85eb55dae1697b15193730d77d33169a099a
+GIT binary patch
+literal 3322
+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
+Eg6S_{P5=M^
+
+literal 0
+HcmV?d00001
+
+diff --git a/tools/ios27/s9plus/looksmgr/Icon@3x.png b/tools/ios27/s9plus/looksmgr/Icon@3x.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f86a2836977fad457ccc023788707937cc49052
+GIT binary patch
+literal 4820
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/tools/ios27/s9plus/looksmgr/Info.plist b/tools/ios27/s9plus/looksmgr/Info.plist
+new file mode 100644
+index 00000000..dc5d5ff5
+--- /dev/null
++++ b/tools/ios27/s9plus/looksmgr/Info.plist
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0"><dict>
++<key>CFBundleIdentifier</key><string>org.s9.looksmgr</string><key>CFBundleExecutable</key><string>looksmgr</string><key>CFBundleName</key><string>looksmgr</string><key>CFBundleDisplayName</key><string>looksmgr</string>
++<key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>16.0</string>
++<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array><key>UIDeviceFamily</key><array><integer>1</integer></array><key>LSRequiresIPhoneOS</key><true/><key>UILaunchScreen</key><dict/>
++<key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
++<key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>Icon</string></array></dict></dict>
++<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
++</dict></plist>
+diff --git a/tools/ios27/s9plus/looksmgr/ent.plist b/tools/ios27/s9plus/looksmgr/ent.plist
+new file mode 100644
+index 00000000..0b1b1e58
+--- /dev/null
++++ b/tools/ios27/s9plus/looksmgr/ent.plist
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
++<key>application-identifier</key><string>org.s9.looksmgr</string><key>platform-application</key><true/>
++<key>com.apple.private.security.no-sandbox</key><true/><key>com.apple.frontboard.shutdown</key><true/>
++<key>com.apple.security.exception.mach-lookup.global-name</key><array><string>com.apple.frontboard.systemappservices</string></array>
++</dict></plist>
+diff --git a/tools/ios27/s9plus/looksmgr/main.m b/tools/ios27/s9plus/looksmgr/main.m
+new file mode 100644
+index 00000000..32962b6a
+--- /dev/null
++++ b/tools/ios27/s9plus/looksmgr/main.m
+@@ -0,0 +1,207 @@
++/*
++ * looksmgr: the effects and the phone's two screen sizes, one tap and a restart. The size is a line in /private/var/db/hakios-screen that the kernel reads as it starts.
++ * As a tool:  looksmgr get | set W H | set motion|solid 0/1 | set tint 0..1 | restart
++ */
++#import <UIKit/UIKit.h>
++#include <dlfcn.h>
++#include <notify.h>
++#include <fcntl.h>
++#include <sys/sysctl.h>
++#define SIZE_FILE "/private/var/db/hakios-screen"
++static void *ax(const char *n)
++{
++	static void *h;
++	if (!h) h = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
++	return h ? dlsym(h, n) : NULL;
++}
++static BOOL axget(const char *n) { unsigned char (*f)(void) = ax(n); return f && f(); }
++static void axset(const char *n, BOOL v) { void (*f)(unsigned char) = ax(n); if (f) f(v); }
++static BOOL motion(void) { return axget("_AXSReduceMotionEnabled"); }
++static BOOL solid(void) { return axget("_AXSEnhanceBackgroundContrastEnabled"); }
++static double tint(void)
++{
++	id v = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("UIViewGlassTintAmount"), CFSTR("com.apple.UIKit")));
++	return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0;
++}
++static void set_motion(BOOL v) { axset("_AXSSetReduceMotionEnabled", v); }
++static void set_solid(BOOL v) { axset("_AXSSetEnhanceBackgroundContrastEnabled", v); }
++static void set_tint(double v)
++{
++	CFStringRef d = CFSTR("com.apple.UIKit");
++	CFPreferencesSetAppValue(CFSTR("UIViewGlassTintAmount"), (__bridge CFTypeRef)@(v), d);
++	CFPreferencesSetAppValue(CFSTR("UIViewGlassLegibilitySetting"), (__bridge CFTypeRef)@(v > 0.01 ? 1 : 0), d);
++	CFPreferencesAppSynchronize(d);
++	notify_post("UIViewGlassLegibilityUpdateNotification");
++	notify_post("UIViewGlassTintAmountUpdateNotification");
++}
++static CGSize running(void)
++{
++	uint32_t w = 828, h = 1702;
++	size_t n = 4;
++	sysctlbyname("kern.hakios.screen_w", &w, &n, NULL, 0);
++	n = 4;
++	sysctlbyname("kern.hakios.screen_h", &h, &n, NULL, 0);
++	return CGSizeMake(w, h);
++}
++static CGSize chosen(void)
++{
++	char t[32] = "";
++	int w = 0, h = 0, f = open(SIZE_FILE, O_RDONLY);
++	if (f >= 0) { (void)read(f, t, sizeof(t) - 1); close(f); }
++	return sscanf(t, "%d %d", &w, &h) == 2 ? CGSizeMake(w, h) : CGSizeMake(828, 1702);
++}
++static BOOL choose(int w, int h)
++{
++	char t[32];
++	int n = snprintf(t, sizeof(t), "%d %d\n", w, h), f = open(SIZE_FILE, O_WRONLY | O_TRUNC);
++	if (f < 0) return NO;
++	BOOL ok = write(f, t, n) == n && fsync(f) == 0;
++	close(f);
++	return ok;
++}
++@interface NSObject (FBS)
+++ (id)sharedService;
++- (id)initWithReason:(NSString *)r;
++- (void)setRebootType:(long long)t;
++- (void)shutdownWithOptions:(id)o;
++- (void)reboot;
++@end
++static NSString *restart(void)
++{
++	dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
++	id s = [NSClassFromString(@"FBSSystemService") sharedService];
++	Class O = NSClassFromString(@"FBSShutdownOptions");
++	if (O && [s respondsToSelector:@selector(shutdownWithOptions:)]) {
++		id o = [[O alloc] initWithReason:@"looksmgr"];
++		[o setRebootType:1];
++		[s shutdownWithOptions:o];
++		return @"asked with options";
++	}
++	if ([s respondsToSelector:@selector(reboot)]) { [s reboot]; return @"asked"; }
++	return @"no way to restart found";
++}
++
++static const struct { __unsafe_unretained NSString *name, *text; int w, h; } S[2] = {
++	{ @"Low", @"828 × 1702: the earlier size, less work for the phone", 828, 1702 },
++	{ @"High", @"1170 × 2406: sharper, like iPhone 14", 1170, 2406 },
++};
++
++@interface Main : UITableViewController
++@end
++@implementation Main
++- (void)viewDidLoad
++{
++	[super viewDidLoad];
++	self.title = @"looksmgr";
++	self.navigationController.navigationBar.prefersLargeTitles = YES;
++	[NSNotificationCenter.defaultCenter addObserver:self selector:@selector(again) name:UIApplicationWillEnterForegroundNotification object:nil];
++}
++- (void)again { [self.tableView reloadData]; }
++- (BOOL)pending { return (int)chosen().width != (int)running().width; }
++- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.pending ? 3 : 2; }
++- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return s == 0 ? 2 : s == 1 ? 3 : 1; }
++- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s { return s == 0 ? @"Resolution" : s == 1 ? @"Effects" : nil; }
++- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s
++{
++	if (s == 1) return @"Effects change right away, no restart needed. Reduce Transparency removes the live blurs, which saves the most graphics work.";
++	return s ? nil : [NSString stringWithFormat:@"Now running at %d × %d.%@", (int)running().width, (int)running().height,
++	    self.pending ? @" The new resolution starts after a restart." : @""];
++}
++- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)i
++{
++	UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
++	if (i.section == 1) {
++		c.selectionStyle = UITableViewCellSelectionStyleNone;
++		c.textLabel.text = @[@"Liquid Glass", @"Reduce Transparency", @"Reduce Motion"][i.row];
++		if (i.row == 0) {
++			UISegmentedControl *g = [[UISegmentedControl alloc] initWithItems:@[@"Clear", @"Half", @"Tinted"]];
++			g.selectedSegmentIndex = tint() < 0.25 ? 0 : tint() < 0.75 ? 1 : 2;
++			[g addTarget:self action:@selector(glass:) forControlEvents:UIControlEventValueChanged];
++			c.accessoryView = g;
++		} else {
++			UISwitch *w = [UISwitch new];
++			w.tag = i.row;
++			w.on = i.row == 1 ? solid() : motion();
++			[w addTarget:self action:@selector(flip:) forControlEvents:UIControlEventValueChanged];
++			c.accessoryView = w;
++		}
++		return c;
++	}
++	if (i.section == 2) {
++		c.textLabel.text = @"Restart Now";
++		c.textLabel.textColor = UIColor.systemRedColor;
++		return c;
++	}
++	c.textLabel.text = S[i.row].name;
++	c.detailTextLabel.text = S[i.row].text;
++	c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
++	c.detailTextLabel.numberOfLines = 0;
++	c.accessoryType = (int)chosen().width == S[i.row].w ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
++	return c;
++}
++- (void)flip:(UISwitch *)w { if (w.tag == 1) set_solid(w.on); else set_motion(w.on); }
++- (void)glass:(UISegmentedControl *)g { set_tint(g.selectedSegmentIndex / 2.0); }
++- (void)say:(NSString *)m
++{
++	UIAlertController *a = [UIAlertController alertControllerWithTitle:@"looksmgr" message:m preferredStyle:UIAlertControllerStyleAlert];
++	[a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
++	[self presentViewController:a animated:YES completion:nil];
++}
++- (void)ask
++{
++	UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Restart now?" message:@"The phone takes about a minute to come back." preferredStyle:UIAlertControllerStyleAlert];
++	[a addAction:[UIAlertAction actionWithTitle:@"Later" style:UIAlertActionStyleCancel handler:nil]];
++	[a addAction:[UIAlertAction actionWithTitle:@"Restart" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { restart(); }]];
++	[self presentViewController:a animated:YES completion:nil];
++}
++- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)i
++{
++	[t deselectRowAtIndexPath:i animated:YES];
++	if (i.section == 1) return;
++	BOOL ok = i.section == 2 || choose(S[i.row].w, S[i.row].h);
++	[t reloadData];
++	if (!ok) [self say:@"The resolution could not be saved."];
++	else if (self.pending) [self ask];
++}
++@end
++@interface Scene : UIResponder <UIWindowSceneDelegate>
++@property (nonatomic, strong) UIWindow *window;
++@end
++@implementation Scene
++- (void)scene:(UIScene *)s willConnectToSession:(UISceneSession *)e options:(UISceneConnectionOptions *)o
++{
++	self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)s];
++	self.window.rootViewController = [[UINavigationController alloc] initWithRootViewController:[[Main alloc] initWithStyle:UITableViewStyleInsetGrouped]];
++	[self.window makeKeyAndVisible];
++}
++@end
++@interface App : UIResponder <UIApplicationDelegate>
++@end
++@implementation App
++- (UISceneConfiguration *)application:(UIApplication *)a configurationForConnectingSceneSession:(UISceneSession *)s options:(UISceneConnectionOptions *)o
++{
++	UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:nil sessionRole:s.role];
++	c.delegateClass = Scene.class;
++	return c;
++}
++@end
++int main(int argc, char **argv)
++{
++	@autoreleasepool {
++		NSString *v = argc > 1 ? @(argv[1]) : @"", *k = argc > 2 ? @(argv[2]) : @"";
++		if ([v isEqual:@"get"] || [v isEqual:@"set"]) {
++			if ([v isEqual:@"set"] && argc == 4 && k.intValue > 0) printf("saved %d\n", choose(k.intValue, atoi(argv[3])));
++			if ([v isEqual:@"set"] && argc == 4) {
++				double n = atof(argv[3]);
++				if ([k isEqual:@"motion"]) set_motion(n != 0);
++				if ([k isEqual:@"solid"]) set_solid(n != 0);
++				if ([k isEqual:@"tint"]) set_tint(n);
++			}
++			CGSize r = running(), c = chosen();
++			printf("size %gx%g (chosen %gx%g) motion %d solid %d tint %g\n", r.width, r.height, c.width, c.height, motion(), solid(), tint());
++			return 0;
++		}
++		if ([v isEqual:@"restart"]) { puts(restart().UTF8String); sleep(5); return 0; }
++		return UIApplicationMain(argc, argv, nil, NSStringFromClass(App.class));
++	}
++}
+diff --git a/tools/ios27/s9plus/s9sb.m b/tools/ios27/s9plus/s9sb.m
+new file mode 100644
+index 00000000..07dce5a3
+--- /dev/null
++++ b/tools/ios27/s9plus/s9sb.m
+@@ -0,0 +1,271 @@
++// s9sb.dylib: SpringBoard, made quicker on the S9. /private/var/local/oslog/s9sb.off turns it off (looked at every half second), for comparisons.
++// 1. Control Centre keeps its glass between openings: UIKit drops and rebuilds the 24 buttons' glass (5 ms each) for a private trait that says nothing about how they look.
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++#import <IOSurface/IOSurfaceRef.h>
++#import <Accelerate/Accelerate.h>
++#include <dlfcn.h>
++#include <math.h>
++#import <objc/message.h>
++#include <malloc/malloc.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <string.h>
++#include <math.h>
++#include <notify.h>
++#import <QuartzCore/QuartzCore.h>
++static FILE *logf_(void){static FILE *f;if(!f){f=fopen("/private/var/local/oslog/s9sb.log","w");if(f)setlinebuf(f);else f=stderr;}return f;}
++#define LOGF logf_()
++// (s9sb.off holds g: no glass part, p: no pages part, nothing: neither)
++static BOOL off,offp,Bar;static int depth;static unsigned skipped,done;static char kBuilt;static Class CCW;
++static NSInteger Gen=1; // raised when transparency or the glass' look is changed: what was built before is built again
++static void (*o_tc)(void*,SEL,void**);static void (*o_ub)(id,SEL);
++static id obj(void *p){return p&&!((uintptr_t)p&7)&&(uintptr_t)p>>32&&malloc_size(p)?(__bridge id)p:nil;}
++static void n_tc(void *s,SEL c,void **x){
++	if(!off&&NSThread.isMainThread&&[((__bridge UIView*)s).window isKindOfClass:CCW]&&[objc_getAssociatedObject((__bridge id)s,&kBuilt) integerValue]==Gen){
++		id u=obj(x[0]),w=obj(x[1]);
++		if([u isKindOfClass:UITraitCollection.class]&&[w isKindOfClass:UITraitCollection.class]&&![w changedTraitsFromTraitCollection:u].count){depth++;o_tc(s,c,x);depth--;return;}
++	}
++	int d=depth;depth=0;o_tc(s,c,x);depth=d;
++}
++static void n_ub(id s,SEL c){
++	if(depth){skipped++;return;}
++	o_ub(s,c);done++;
++	if(NSThread.isMainThread&&[((UIView*)s).window isKindOfClass:CCW])objc_setAssociatedObject(s,&kBuilt,@(Gen),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++// 2. The status bar of a phone without a notch: iOS knows no 828x1702 screen and takes an emergency one ("Fallback": no clock, 40 points); this asks for the plain one. /private/var/db/s9sb.notch keeps Apple's choice.
++static Class (*o_pick[2])(id,SEL,id,id);static Class Plain,Split;
++// A little lower, and its ends further in than Apple's (made for square corners): the S9's corners are round.  /private/var/db/s9sb.bar holds "height side-shift down" in points
++static double BARH=28,SIDE=10,DOWN=5.5;
++static CGSize (*o_size)(id,SEL,NSInteger);static CGSize n_size(id s,SEL c,NSInteger o){CGSize z=o_size(s,c,o);if(z.height>0&&z.height<BARH)z.height=BARH;return z;}
++static id (*o_setup)(id,SEL,UIView*); // gives back the regions of the bar
++static id n_setup(id s,SEL c,UIView *v){
++	NSArray *was=[v.constraints copy];id got=o_setup(s,c,v);static int said;
++	for(NSLayoutConstraint *k in v.constraints){
++		if([was containsObject:k])continue;
++		if(said<40){said++;fprintf(LOGF,"s9sb: bar: %s\n",k.description.UTF8String);}
++		BOOL out=(id)k.firstItem==v||(id)k.secondItem==v;if(!out)continue;
++		double g=(id)k.firstItem==v?-1:1;NSLayoutAttribute a=(id)k.firstItem==v?k.secondAttribute:k.firstAttribute;
++		if(a==NSLayoutAttributeLeading||a==NSLayoutAttributeLeft)k.constant+=g*SIDE;
++		else if(a==NSLayoutAttributeTrailing||a==NSLayoutAttributeRight)k.constant-=g*SIDE;
++		else if((a==NSLayoutAttributeBottom||a==NSLayoutAttributeTop)&&fabs(k.constant)>1)k.constant+=g*DOWN;
++	}
++	return got;
++}
++// The notched layout of the 828-wide iPhones (clock left, icons right, centred in their halves) on a thin bar: only its height and the notch's size change.  /private/var/db/s9sb.thin holds "height gap-width gap-height clock-to-edge icons-to-edge" (points further out than Apple's); /private/var/db/s9sb.plain asks for the plain bar above
++static double THIN=32,GAPW=190,GAPH=20,CLOCK=16,EDGE=10;static BOOL Thin;static Class Ears;
++static double n_high(id s,SEL c){return THIN;}
++static double n_edgeward(id s,SEL c){return 1-EDGE+CLOCK;} // (UIKit adds the clock's to it)
++static double n_clockward(id s,SEL c){return -1.5-CLOCK;}
++static double n_even(id s,SEL c){double w=MIN(UIScreen.mainScreen.bounds.size.width,UIScreen.mainScreen.bounds.size.height);return 1+(w>=400?16:15);} // the user, 24/12: Wi-Fi and battery as far from their edge as the clock from its own
++static CGSize n_gap(id s,SEL c){return CGSizeMake(GAPW,GAPH);}
++static BOOL own(Class k,const char *n,void *f){Class m=object_getClass(k);SEL q=sel_registerName(n);Method h=class_getInstanceMethod(m,q);if(!h){fprintf(LOGF,"s9sb: no +%s\n",n);return NO;}class_replaceMethod(m,q,(IMP)f,method_getTypeEncoding(h));return YES;}
++static Class plain(Class k){return !k||[k isSubclassOfClass:Split]?(Thin?Ears:Plain):k;}
++static Class n_pick0(id s,SEL c,id a,id b){return plain(o_pick[0](s,c,a,b));}
++static Class n_pick1(id s,SEL c,id a,id b){return plain(o_pick[1](s,c,a,b));}
++// the room kept free at the top of every app goes with it: 47 points (notch) become 20 (bar); on its side, 47 at the two ends become 20 (round corners)
++static id (*o_edge)(id,SEL,NSInteger);
++static double inset(id e,const char *n){return ((double(*)(id,SEL))objc_msgSend)(e,sel_registerName(n));}
++static id n_edge(id s,SEL c,NSInteger t){
++	static NSMutableDictionary *Z;@synchronized(Plain){id z=Z[@(t)];if(z)return [z copy];}
++	id e=o_edge(s,c,t);if(!e)return e;e=[e copy];
++	for(NSString *k in @[@"safeAreaInsetsPortrait",@"safeAreaInsetsLandscapeLeft",@"safeAreaInsetsLandscapeRight",@"safeAreaInsetsPortraitUpsideDown"]){
++		if(![e respondsToSelector:NSSelectorFromString(k)])continue;id v=[e valueForKey:k];if(!v)continue;
++		double T=inset(v,"topInset"),L=inset(v,"leftInset"),B=inset(v,"bottomInset"),R=inset(v,"rightInset");
++		if([k hasPrefix:@"safeAreaInsetsPortrait"]){if(T>34)T=Thin?THIN:BARH;}else{if(L>20)L=20;if(R>20)R=20;}
++		id w=((id(*)(id,SEL,double,double,double,double))objc_msgSend)([[v class] alloc],sel_registerName("initWithTop:left:bottom:right:"),T,L,B,R);
++		[e setValue:w forKey:k];
++	}
++	fprintf(LOGF,"s9sb: margins %s\n",[[e description] UTF8String]);
++	@synchronized(Plain){if(!Z)Z=[NSMutableDictionary new];Z[@(t)]=[e copy];}
++	return e;
++}
++static void notchless(void){
++	if(access("/private/var/db/s9sb.notch",0)==0)return;
++	SEL q=sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");Class a=objc_getClass("STUIStatusBarVisualProvider_iOS"),b=objc_getClass("STUIStatusBarVisualProvider_Phone");
++	Bar=YES;Plain=objc_getClass("STUIStatusBarVisualProvider_LegacyPhone");Split=objc_getClass("STUIStatusBarVisualProvider_Split");
++	if(!a||!b||!Plain||!Split){fprintf(LOGF,"s9sb: status bar classes missing\n");return;}
++	{FILE *f=fopen("/private/var/db/s9sb.bar","r");if(f){double h,x,d;if(fscanf(f,"%lf %lf %lf",&h,&x,&d)==3&&h>=20&&h<=47&&fabs(x)<60&&fabs(d)<20){BARH=h;SIDE=x;DOWN=d;}fclose(f);}}
++	Ears=objc_getClass("STUIStatusBarVisualProvider_Split828");
++	{FILE *f=fopen("/private/var/db/s9sb.thin","r");if(f){double h,w,g,q,x;if(fscanf(f,"%lf %lf %lf %lf %lf",&h,&w,&g,&q,&x)==5&&fabs(q)<40&&fabs(x)<40&&h>=20&&h<=48&&w>=0&&w<300&&g>=0&&g<=h){THIN=h;GAPW=w;GAPH=g;CLOCK=q;EDGE=x;}fclose(f);}}
++	BOOL stock=Ears&&access("/private/var/db/s9sb.plain",0)&&access("/private/var/db/s9sb.thin",0); // 24/12, the user's choice: the notched layout as Apple makes it, unless one of the two files asks for another
++	if(stock)Thin=own(Ears,"trailingCenteringOffset",n_even)||1;
++	else if(Ears&&access("/private/var/db/s9sb.plain",0))Thin=own(Ears,"height",n_high)&&own(Ears,"notchSize",n_gap)&&own(Ears,"trailingCenteringOffset",n_edgeward)&&own(Ears,"leadingCenteringOffset",n_clockward);
++	{Method z=class_getClassMethod(Plain,sel_registerName("intrinsicContentSizeForOrientation:")),u=class_getInstanceMethod(Plain,sel_registerName("setupInContainerView:"));
++	 if(z)o_size=(void*)method_setImplementation(z,(IMP)n_size);if(u)o_setup=(void*)method_setImplementation(u,(IMP)n_setup);if(!z||!u)fprintf(LOGF,"s9sb: bar size %p layout %p\n",z,u);}
++	Method m=class_getClassMethod(a,q),n=class_getClassMethod(b,q);
++	o_pick[0]=(void*)method_setImplementation(m,(IMP)n_pick0);if(n!=m)o_pick[1]=(void*)method_setImplementation(n,(IMP)n_pick1);
++	if(stock)return;
++	Method e=class_getClassMethod(objc_getClass("UISApplicationSupportDisplayEdgeInfo"),sel_registerName("sbh_displayEdgeInfoForScreenType:"));if(e)o_edge=(void*)method_setImplementation(e,(IMP)n_edge);else fprintf(LOGF,"s9sb: no margins\n");
++}
++// 3. The sheet pulled from the top: the stand-in status bar, the same as the real one now, made and thrown away several times per pull, is left out. (Loading the hidden pages only once made the slide worse: 23 frames a second against 33.)
++static void (*o_fake)(id,SEL,BOOL);static void n_fake(id s,SEL c,BOOL v){if(offp||!Bar)o_fake(s,c,v);}
++// 4. No parallax: the gyroscope woke SpringBoard 60 times a second with the phone on a table (12% of a core).
++static BOOL (*o_gen)(id,SEL);static BOOL n_gen(id s,SEL c){return NO;}
++// 5. The Home's widget page stays built: iOS takes its widgets down on leaving and puts them back only when the slide has ended (an empty page for 600 ms, then 230 ms standing still).  (s9sb.off holds w: without)
++static BOOL offw;static char kHome; // (set on the Home page's list and stacks: the lock screen's page has the same location, and stays empty when kept built)
++static __weak UIViewController *HomePage;
++static BOOL athome(UIResponder *v){UIViewController *h=HomePage;if(!h)return NO;if(objc_getAssociatedObject(v,&kHome))return YES;for(UIResponder *x=v;x;x=[x isKindOfClass:UIViewController.class]&&((UIViewController*)x).parentViewController?((UIViewController*)x).parentViewController:x.nextResponder)if(x==h){objc_setAssociatedObject(v,&kHome,@1,OBJC_ASSOCIATION_RETAIN_NONATOMIC);return YES;}return NO;}
++static void (*o_vis)(id,SEL,long long);
++static void n_vis(id s,SEL c,long long v){
++	static char k;if(v&&!offw){NSNumber *t=objc_getAssociatedObject(s,&k);
++		if(!t){id l=[s respondsToSelector:sel_registerName("iconLocation")]?((id(*)(id,SEL))objc_msgSend)(s,sel_registerName("iconLocation")):nil;if(l){t=@([l isKindOfClass:NSString.class]&&[l isEqualToString:@"SBIconLocationTodayView"]);objc_setAssociatedObject(s,&k,t,OBJC_ASSOCIATION_RETAIN_NONATOMIC);static int n;if(n++<30)fprintf(LOGF,"s9sb: list at %s\n",[l description].UTF8String);}}
++		if(t.boolValue&&athome(s))v=0;}
++	o_vis(s,c,v);
++}
++static BOOL lent; // a widget is shown in one place at a time: the Home lends them while the lock screen's page is up
++static BOOL (*o_fv)(id,SEL);static BOOL n_fv(id s,SEL c){
++	if(o_fv(s,c))return YES;if(offw||lent||![s respondsToSelector:sel_registerName("iconLocation")])return NO;
++	id l=((id(*)(id,SEL))objc_msgSend)(s,sel_registerName("iconLocation"));return [l isKindOfClass:NSString.class]&&[l isEqualToString:@"SBIconLocationTodayView"]&&athome(s);
++}
++static void hook(Class k,const char *n,void *f,void *o){Method m=class_getInstanceMethod(k,sel_registerName(n));if(!m){fprintf(LOGF,"s9sb: no %s\n",n);return;}*(IMP*)o=method_getImplementation(m);method_setImplementation(m,(IMP)f);}
++// 6. The lock screen's widget page: each widget, already in its icon, was hung again on the page itself (all of them at 0,0, one on the other): back into the icon.
++static void (*o_added)(id,SEL,id,id);
++static void n_added(UIViewController *s,SEL c,id list,UIView *icon){
++	o_added(s,c,list,icon);SEL q=sel_registerName("customIconImageViewController"),i=sel_registerName("_insertIconImageView:");
++	UIViewController *w=[icon respondsToSelector:q]?((id(*)(id,SEL))objc_msgSend)(icon,q):nil;UIView *v=w.viewIfLoaded;
++	if(v&&s.isViewLoaded&&v.superview==s.view&&![v isDescendantOfView:icon]&&[icon respondsToSelector:i]){((void(*)(id,SEL,id))objc_msgSend)(icon,i,v);[icon setNeedsLayout];static int n;if(n++<12)fprintf(LOGF,"s9sb: widget back in its icon %d\n",[v isDescendantOfView:icon]);}
++}
++// ... (5) and built once before it is first looked at: 15 s after the Home starts it is told it appears, and 5 s later that it is gone.
++typedef id (*New)(id,SEL,id,id,id,long) __attribute__((ns_returns_retained));static New o_new;
++static BOOL seen(UIViewController *c){UIWindow *w=c.view.window;return w&&CGRectIntersectsRect(CGRectInset([c.view convertRect:c.view.bounds toView:nil],20,20),w.bounds);}
++static void after(double s,dispatch_block_t b){dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(s*NSEC_PER_SEC)),dispatch_get_main_queue(),b);}
++static void warm(UIViewController *c){
++	if(offw||!c.isViewLoaded||!c.view.window||seen(c)||UIApplication.sharedApplication.isIgnoringInteractionEvents)return;
++	double t=CACurrentMediaTime();[c beginAppearanceTransition:YES animated:NO];[c.view layoutIfNeeded];[c endAppearanceTransition];fprintf(LOGF,"s9sb: widget page warmed in %.0f ms\n",(CACurrentMediaTime()-t)*1e3);
++	after(5,^{if(seen(c)){fprintf(LOGF,"s9sb: it is being looked at\n");return;}[c beginAppearanceTransition:NO animated:NO];[c endAppearanceTransition];});
++}
++static void lend(BOOL on){
++	if(lent==on)return;lent=on;UIViewController *h=HomePage;if(!h.isViewLoaded)return;
++	if(!on){after(1.5,^{UIViewController *v=HomePage;if(!lent&&v)warm(v);});return;}
++	SEL q=sel_registerName("_updateWidgetViewsWithAnimationUpdateMode:");int n=0;Class k=objc_getClass("SBHWidgetStackViewController");
++	for(UIViewController *w in h.childViewControllers)if([w isKindOfClass:k]&&[w respondsToSelector:q]){((void(*)(id,SEL,long))objc_msgSend)(w,q,1);n++;}
++	static int m;if(m++<6)fprintf(LOGF,"s9sb: %d widget stacks lent to the lock screen\n",n);
++}
++static void (*o_wa)(id,SEL,BOOL),(*o_dd)(id,SEL,BOOL);
++static int state(id v){return ((int(*)(id,SEL))objc_msgSend)(v,sel_registerName("_appearState"));}
++static void n_wa(UIViewController *s,SEL c,BOOL a){
++	if(HomePage&&s!=HomePage){
++		// its stacks were made "already appeared" and would not ask for their widgets
++		for(UIViewController *w in s.childViewControllers)if(state(w)==2){[w beginAppearanceTransition:NO animated:NO];[w endAppearanceTransition];}
++		lend(YES);}
++	o_wa(s,c,a);
++}
++static void n_dd(id s,SEL c,BOOL a){o_dd(s,c,a);if(HomePage&&s!=HomePage)lend(NO);}
++static __attribute__((ns_returns_retained)) id n_new(id s,SEL q,id m,id l,id r,long loc){id c=o_new(s,q,m,l,r,loc);if(c&&loc==1){HomePage=c;__weak UIViewController *k=c;after(15,^{UIViewController *v=k;if(v)warm(v);});}return c;}
++// 7. The Control Centre's modules build their buttons (0.6 s of work, two thirds of it the connectivity ones) at the very first pull after a boot: each shown and hidden once, one at a time, while nobody looks.  (c in s9sb.off when SpringBoard starts: without)
++static void modules(UIViewController *c,NSMutableArray *a){for(UIViewController *k in c.childViewControllers){if([k isKindOfClass:objc_getClass("CCUIContentModuleContainerViewController")])[a addObjectsFromArray:k.childViewControllers];else modules(k,a);}}
++static void ready(NSMutableArray *a,UIWindow *w,double spent){
++	if(!a.count||!w.hidden){fprintf(LOGF,"s9sb: Control Centre made ready in %.0f ms, %lu modules left\n",spent*1e3,(unsigned long)a.count);return;}
++	UIViewController *k=a.firstObject;[a removeObjectAtIndex:0];double t=CACurrentMediaTime();
++	@try{if(state(k)==0&&k.isViewLoaded){[k beginAppearanceTransition:YES animated:NO];[k.view setNeedsLayout];[k.view layoutIfNeeded];[k endAppearanceTransition];[k beginAppearanceTransition:NO animated:NO];[k endAppearanceTransition];}}@catch(NSException *e){fprintf(LOGF,"s9sb: module %s: %s\n",object_getClassName(k),e.reason.UTF8String);}
++	double d=CACurrentMediaTime()-t;after(.15,^{ready(a,w,spent+d);});
++}
++static void ccready(void){
++	char b[8]={0};int fd=open("/private/var/local/oslog/s9sb.off",0);if(fd>=0){read(fd,b,7);close(fd);if(!*b||strchr(b,'c'))return;}
++	for(UIScene *s in UIApplication.sharedApplication.connectedScenes)if([s isKindOfClass:UIWindowScene.class])for(UIWindow *w in ((UIWindowScene*)s).windows)
++		if([w isKindOfClass:objc_getClass("SBControlCenterWindow")]&&w.hidden){NSMutableArray *a=[NSMutableArray new];modules(w.rootViewController,a);ready(a,w,0);return;}
++}
++// 7. iOS knows screens by width and height, and takes the largest one that fits in both: ours, shorter than the iPhone as wide, got the small margins, icons and widgets of an old small iPhone. Told instead: the iPhone of the same width.
++// (Apple's own switch for it, _SBHScreenTypeLookupCommon's: 24B156's addresses, checked by the code around them. /private/var/db/s9sb.type: a type's number, 0: as before)
++extern const void *_dyld_get_shared_cache_range(size_t *);
++#include <sys/sysctl.h>
++static void screentype(void){
++	static const uint32_t code[12]={0x90141268,0xf940a908,0xb100051f,0x54000b01,0x90137d28,0x396dc109,0xf85983a8,0x360000a9,0x90137ce9,0xf9425135,0xf9000d15,0x14000002};
++	size_t n=0;uintptr_t base=(uintptr_t)_dyld_get_shared_cache_range(&n);if(!base)return;uintptr_t d=base-0x180000000;
++	if(memcmp((void*)(d+0x1c5e152fc),code,sizeof code)||*(uint32_t*)(d+0x1c5e1569c)!=0xd503237f){fprintf(LOGF,"s9sb: another SpringBoardHome: screen type left alone\n");return;}
++	uint32_t w=828;size_t l=4;sysctlbyname("kern.hakios.screen_w",&w,&l,NULL,0);double k=w>=1000?3:2;
++	typedef struct{double w,h,scale,sub;long home;}Spec;Spec(*spec)(long)=(void*)(d+0x1c5e1569c);long best=-1;double off=1e9;
++	for(long t=0;t<=0x22;t++){Spec q=spec(t);fprintf(LOGF,"s9sb: screen type %ld: %gx%g @%g %lx home %ld\n",t,q.w,q.h,q.scale,*(long*)&q.sub,q.home);
++		if(q.w<=0||q.h/q.w<2||q.w>w/k+.5)continue;double e=(w/k-q.w)*10+(q.scale==k?0:1)+(q.h/1000);if(e<off){off=e;best=t;}}
++	FILE *f=fopen("/private/var/db/s9sb.type","r");if(f){long t;if(fscanf(f,"%ld",&t)==1)best=t>0&&t<0x79?t:-1;fclose(f);}
++	fprintf(LOGF,"s9sb: %g points wide: screen type %ld\n",w/k,best);if(best<0)return;
++	*(long*)(d+0x1ecdb14a0)=best;*(volatile uint8_t*)(d+0x1ecdb9b70)=1;
++}
++/* apps made for a given iPhone's height were put in an iPhone 8's 16:9 window, because no iPhone is 802 points high: every app gets the whole screen */
++static BOOL (*o_dcm)(id,SEL);static BOOL n_dcm(id s,SEL c){return YES;}
++/* 9. the App Library's and Spotlight's blurred background was taken at full resolution, 2.8 million pixels copied and brought down again in every frame: a quarter of it each way looks the same once blurred. (m in s9sb.off) */
++static void (*o_msc)(id,SEL,double);static BOOL offm;
++static void n_msc(CALayer *l,SEL c,double v){if(v>.5&&!offm&&l.bounds.size.width>=380&&l.bounds.size.height>=700)v=.25;o_msc(l,c,v);}
++static void materials(void){char b[8]={0};int fd=open("/private/var/local/oslog/s9sb.off",0);if(fd>=0){read(fd,b,7);close(fd);offm=!*b||strchr(b,'m');}
++	Class k=objc_getClass("MTMaterialLayer");SEL s=sel_registerName("setScale:");Method m=k?class_getInstanceMethod(k,s):NULL;if(!m){fprintf(LOGF,"s9sb: no material layer\n");return;}
++	o_msc=(void*)method_getImplementation(m);if(!class_addMethod(k,s,(IMP)n_msc,method_getTypeEncoding(m)))method_setImplementation(m,(IMP)n_msc);}
++/* 10. the App Library's background stands still, yet the wallpaper, its capture, blur and composite were done in every frame (3-4 ms of GPU): once settled it is covered with an opaque picture of itself, gone before anything moves it. (/private/var/db/lb.off) */
++static char Kpic,Kgen;static NSUInteger LbN;
++static double num(id o,NSString *k,double d){@try{id v=[o valueForKey:k];return v?[v doubleValue]:d;}@catch(id e){return d;}}
++static BOOL lboff(void){return access("/private/var/db/lb.off",F_OK)==0;}
++static void thaw(UIView *v){objc_setAssociatedObject(v,&Kgen,@(++LbN),OBJC_ASSOCIATION_RETAIN);CALayer *p=objc_getAssociatedObject(v,&Kpic);if(p){[CATransaction begin];[CATransaction setDisableActions:YES];[p removeFromSuperlayer];[CATransaction commit];objc_setAssociatedObject(v,&Kpic,nil,OBJC_ASSOCIATION_RETAIN);}}
++static UIView *material(UIView *v){Class k=objc_getClass("MTMaterialView");for(UIView *s in v.subviews)if([s isKindOfClass:k])return s;return nil;}
++static id ks(const char *n){void *p=dlsym(RTLD_DEFAULT,n);return p?(__bridge id)*(void**)p:nil;}
++static IOSurfaceRef picture(NSArray *ctx,int w,int h,double k){
++	IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth:@(w),(id)kIOSurfaceHeight:@(h),(id)kIOSurfaceBytesPerElement:@4,(id)kIOSurfacePixelFormat:@(0x42475241)});if(!s)return NULL;
++	int(*snap)(int,CFDictionaryRef)=dlsym(RTLD_DEFAULT,"CARenderServerSnapshot");
++	NSMutableDictionary *d=[NSMutableDictionary new];
++	#define P(K,V) {id kk=ks(K);if(kk&&V)d[kk]=V;else fprintf(LOGF,"lb: no %s\n",K);}
++	P("kCASnapshotMode",ks("kCASnapshotModeIncludeContextList"));NSMutableArray *cl=[NSMutableArray new];for(NSNumber *c in ctx)[cl addObject:@{@"contextId":c}];P("kCASnapshotContextList",cl);P("kCASnapshotDestination",(__bridge id)s);P("kCASnapshotDisplayName",@"LCD");
++	/* one pixel for each point: a transform given here is not looked at */P("kCASnapshotFormatOpaque",@YES);
++	int r=-1;@try{if(snap)r=snap(0,(__bridge CFDictionaryRef)d);}@catch(id e){fprintf(LOGF,"lb: snapshot threw: %s\n",[[e description] UTF8String]);}IOSurfaceLock(s,0,NULL);const uint32_t *b=IOSurfaceGetBaseAddress(s);fprintf(LOGF,"lb: snapshot of %lu contexts: %d, middle %08x\n",(unsigned long)ctx.count,r,b[(h/2)*IOSurfaceGetBytesPerRow(s)/4+w/2]);IOSurfaceUnlock(s,0,NULL);
++	return s;
++}
++/* the material's own filters, in their order: a gaussian blur, saturation, brightness */
++static CGImageRef finish(IOSurfaceRef s,double sigma,double sat,double bri){
++	int w=(int)IOSurfaceGetWidth(s),h=(int)IOSurfaceGetHeight(s);size_t row=w*4;uint8_t *a=malloc(row*h),*b=malloc(row*h);
++	IOSurfaceLock(s,1,NULL);const uint8_t *q=IOSurfaceGetBaseAddress(s);for(int y=0;y<h;y++)memcpy(a+y*row,q+y*IOSurfaceGetBytesPerRow(s),row);IOSurfaceUnlock(s,1,NULL);
++	if(sigma>.3){vImage_Buffer A={a,h,w,row},B={b,h,w,row};int d=(int)floor(sigma*3*sqrt(2*M_PI)/4+.5)|1;vImageBoxConvolve_ARGB8888(&A,&B,NULL,0,0,d,d,NULL,kvImageEdgeExtend);vImageBoxConvolve_ARGB8888(&B,&A,NULL,0,0,d,d,NULL,kvImageEdgeExtend);vImageBoxConvolve_ARGB8888(&A,&B,NULL,0,0,d,d,NULL,kvImageEdgeExtend);uint8_t *t=a;a=b;b=t;}
++	for(size_t i=0;i<row*h;i+=4){float B=a[i],G=a[i+1],R=a[i+2],l=.2126f*R+.7152f*G+.0722f*B;float c[3]={B,G,R};for(int j=0;j<3;j++){float v=l+(c[j]-l)*sat+bri*255;a[i+j]=v<0?0:v>255?255:v+.5f;}a[i+3]=255;}
++	free(b);CGColorSpaceRef cs=(__bridge CGColorSpaceRef)(__bridge id)CGColorSpaceCreateWithName(kCGColorSpaceSRGB);CGDataProviderRef p=CGDataProviderCreateWithCFData((__bridge CFDataRef)[NSData dataWithBytesNoCopy:a length:row*h freeWhenDone:YES]);
++	CGImageRef im=CGImageCreate(w,h,8,32,row,cs,kCGBitmapByteOrder32Little|kCGImageAlphaNoneSkipFirst,p,NULL,true,kCGRenderingIntentDefault);CGDataProviderRelease(p);return im;
++}
++/* only on the bare Home: under the cover sheet or an app the wallpaper is half there or not at all, and it may be changed meanwhile */
++static __weak UIView *LbV;static int LbS=-1;
++static BOOL sbup;
++/* 1 = the lock screen or its curtain is up, 2 = an app is in front, 4 = too early. Only public calls, and never an exception: one here ends SpringBoard at every start. */
++static int lbstate(void){if(!sbup)return 4;int r=0;@try{
++	for(UIScene *s in UIApplication.sharedApplication.connectedScenes)if([s isKindOfClass:UIWindowScene.class])for(UIWindow *w in ((UIWindowScene*)s).windows)if(!w.hidden&&strstr(object_getClassName(w),"CoverSheet"))r|=1;
++	SEL b=sel_registerName("_accessibilityFrontMostApplication");if([UIApplication.sharedApplication respondsToSelector:b]&&((id(*)(id,SEL))objc_msgSend)(UIApplication.sharedApplication,b))r|=2;}@catch(id e){return 4;}return r;}
++static void settle(UIView *v,id gen);
++static void moved(UIView *v){LbV=v;thaw(v);id g=objc_getAssociatedObject(v,&Kgen);__weak UIView *w=v;dispatch_after(dispatch_time(0,350*NSEC_PER_MSEC),dispatch_get_main_queue(),^{UIView *s=w;if(s)settle(s,g);});}
++static void settle(UIView *v,id gen){
++	if(lbstate())return;
++	UIView *m=material(v);if(lboff()||objc_getAssociatedObject(v,&Kgen)!=gen||!v.window||!m||UIAccessibilityIsReduceTransparencyEnabled())return;
++	for(UIView *p=v;p;p=p.superview)if(p.hidden||p.alpha<.999)return;
++	if(num(m,@"weighting",0)<.999)return;
++	for(UIView *q in v.subviews){fprintf(LOGF,"lb: %p %s w %.3f hid %d a %.2f op %.2f:",v,object_getClassName(q),num(q,@"weighting",-1),q.hidden,q.alpha,q.layer.opacity);for(id f in q.layer.filters){fprintf(LOGF," %s",[[f valueForKey:@"type"] UTF8String]);for(NSString *n in @[@"inputRadius",@"inputAmount",@"inputValues",@"inputNormalizeEdges",@"inputColorMatrix"]){@try{id x=[f valueForKey:n];if(x)fprintf(LOGF,"[%s %s]",n.UTF8String,[[x description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String);}@catch(id e){}}}fprintf(LOGF,"\n");}
++	double r=0,sat=1,bri=0;for(id f in m.layer.filters){NSString *t=[f valueForKey:@"type"];if([t isEqual:@"gaussianBlur"])r=num(f,@"inputRadius",0);else if([t isEqual:@"colorSaturate"])sat=num(f,@"inputAmount",1);else if([t isEqual:@"colorBrightness"])bri=num(f,@"inputAmount",0);else{fprintf(LOGF,"lb: a filter %s: left alone\n",t.UTF8String);return;}}
++	if(!m.layer.filters.count)return;
++	NSMutableArray *ctx=[NSMutableArray new];for(UIWindow *w in v.window.windowScene.windows)if(!w.hidden&&w.windowLevel<v.window.windowLevel)[ctx addObject:@(((unsigned(*)(id,SEL))objc_msgSend)(w,sel_registerName("_contextId")))];
++	if(!ctx.count)for(UIScene *s in UIApplication.sharedApplication.connectedScenes)if([s isKindOfClass:UIWindowScene.class])for(UIWindow *w in ((UIWindowScene*)s).windows)if(!w.hidden&&w.windowLevel<v.window.windowLevel)[ctx addObject:@(((unsigned(*)(id,SEL))objc_msgSend)(w,sel_registerName("_contextId")))];
++	if(!ctx.count){fprintf(LOGF,"lb: no wallpaper window\n");return;}
++	CGRect scr=v.window.screen.bounds;double sc=v.window.screen.scale,k=1/sc;int W=ceil(scr.size.width*sc*k),H=ceil(scr.size.height*sc*k);__weak UIView *wv=v;
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{IOSurfaceRef s=picture(ctx,W,H,k);if(!s)return;CGImageRef im=finish(s,r*sc*k,sat,bri);CFRelease(s);id img=CFBridgingRelease(im);
++		dispatch_async(dispatch_get_main_queue(),^{UIView *u=wv;if(!u||objc_getAssociatedObject(u,&Kgen)!=gen||!u.window||lbstate())return;
++			CALayer *p=[CALayer layer];p.contents=img;p.opaque=YES;p.contentsGravity=kCAGravityResize;
++			[CATransaction begin];[CATransaction setDisableActions:YES];p.frame=[u.layer convertRect:CGRectMake(0,0,W/(sc*k),H/(sc*k)) fromLayer:u.window.layer];[u.layer addSublayer:p];[CATransaction commit];objc_setAssociatedObject(u,&Kpic,p,OBJC_ASSOCIATION_RETAIN);
++			fprintf(LOGF,"lb: background kept: blur %.1f sat %.2f bri %.3f, %d filters\n",r,sat,bri,(int)material(u).layer.filters.count);});});
++}
++static void lbtick(void){UIView *v=LbV;if(!v)return;int n=lbstate();if(n==LbS)return;LbS=n;if(n)thaw(v);else moved(v);}
++#define HOOKLB(N,T) static void(*o_##N)(id,SEL,T);static void n_##N(UIView *s,SEL c,T x){moved(s);o_##N(s,c,x);}
++HOOKLB(tp,double) HOOKLB(sw,double) HOOKLB(ct,BOOL) HOOKLB(ci,BOOL) HOOKLB(pb,BOOL) HOOKLB(pt,long)
++static void hk(Class k,const char *n,void *f,void *o){Method m=class_getInstanceMethod(k,sel_registerName(n));if(!m){fprintf(LOGF,"lb: no %s\n",n);return;}*(IMP*)o=method_getImplementation(m);method_setImplementation(m,(IMP)f);}
++static void library(void){Class k=objc_getClass("SBSearchBackdropView");if(!k)return;
++	hk(k,"setTransitionProgress:",n_tp,&o_tp);hk(k,"setSpotlightBackgroundWeighting:",n_sw,&o_sw);hk(k,"completeTransitionSuccessfully:",n_ct,&o_ct);hk(k,"completeIncrementalTransitionSuccessfully:",n_ci,&o_ci);hk(k,"prepareForTransitionToBlurred:",n_pb,&o_pb);hk(k,"prepareForTransitionType:",n_pt,&o_pt);
++}
++/* Two starts in a row that ended within 40 s: this start goes without the library, so that a fault of ours cannot keep the phone in a loop. */
++static BOOL faulty(void){const char *p="/private/var/mobile/Library/s9sb.starts";char b[2]={'0',0};int fd=open(p,O_RDWR|O_CREAT,0644);if(fd<0)return NO;if(read(fd,b,1)!=1||b[0]<'0'||b[0]>'9')b[0]='0';int n=b[0]-'0';b[0]=n<9?n+'1':'9';pwrite(fd,b,1,0);close(fd);
++	after(40,^{int f=open(p,O_WRONLY);if(f>=0){pwrite(f,"0",1,0);close(f);}});if(n>=2)fprintf(LOGF,"s9sb: %d short starts in a row: off this time\n",n);return n>=2;}
++__attribute__((constructor)) static void start(void){if(faulty())return;materials();library();hook(objc_getClass("SBApplicationInfo"),"disablesClassicMode",n_dcm,&o_dcm);screentype();notchless();after(11,^{ccready();});after(8,^{sbup=YES;});
++	hook(objc_getClass("SBTodayViewController"),"iconListView:didAddIconView:",n_added,&o_added);
++	hook(objc_getClass("SBTodayViewController"),"viewWillAppear:",n_wa,&o_wa);hook(objc_getClass("SBTodayViewController"),"viewDidDisappear:",n_dd,&o_dd);
++	hook(objc_getClass("SBHomeScreenController"),"_newTodayViewControllerWithIconManager:iconListModel:rootFolder:location:",n_new,&o_new);
++dispatch_async(dispatch_get_main_queue(),^{
++	for(NSString *n in @[UIAccessibilityReduceTransparencyStatusDidChangeNotification,UIAccessibilityDarkerSystemColorsStatusDidChangeNotification])[NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x){Gen++;}];
++	for(NSString *n in @[@"UIViewGlassLegibilityUpdateNotification",@"UIViewGlassTintAmountUpdateNotification"]){int t;notify_register_dispatch(n.UTF8String,&t,dispatch_get_main_queue(),^(int q){Gen++;});}
++	CCW=objc_getClass("SBControlCenterWindow");if(!CCW){fprintf(LOGF,"s9sb: no window class\n");return;}
++	hook(objc_getClass("SBIconListView"),"setContentVisibility:",n_vis,&o_vis);
++	hook(objc_getClass("SBHWidgetStackViewController"),"forcesVisible",n_fv,&o_fv);
++	hook(objc_getClass("_UIMotionEffectEngine"),"_shouldGenerateUpdates",n_gen,&o_gen);
++	hook(UIView.class,"_updateBackground",n_ub,&o_ub);hook(UIView.class,"_traitCollectionDidChangeInternal:",n_tc,&o_tc);
++	hook(objc_getClass("SBCoverSheetPresentationManager"),"_updateShouldDisplayFakeStatusBarInVisibleTransition:",n_fake,&o_fake);
++	static dispatch_source_t T;T=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());dispatch_source_set_timer(T,DISPATCH_TIME_NOW,500*NSEC_PER_MSEC,100*NSEC_PER_MSEC);
++	dispatch_source_set_event_handler(T,^{lbtick();static unsigned last;{char b[8]={0};int fd=open("/private/var/local/oslog/s9sb.off",0);if(fd<0)off=offp=offw=NO;else{read(fd,b,7);close(fd);off=!*b||strchr(b,'g')!=0;offp=!*b||strchr(b,'p')!=0;offw=!*b||strchr(b,'w')!=0;}}if(skipped!=last){last=skipped;fprintf(LOGF,"s9sb: glass kept %u, built %u\n",skipped,done);}});dispatch_resume(T);
++});}
+diff --git a/tools/ios27/s9plus/vq.c b/tools/ios27/s9plus/vq.c
+new file mode 100644
+index 00000000..d41014ea
+--- /dev/null
++++ b/tools/ios27/s9plus/vq.c
+@@ -0,0 +1,34 @@
++// vq.c (24/12): inserted in videocodecd before v.dylib, the hardware video decoder. Built by build.sh
++// v.dylib keeps the last 6 pictures it gave out and then lets VideoToolbox's pool give their surfaces out again. The client's use of
++// a surface does not show in the pool's process, so with a queue longer than that a picture was overwritten BEFORE it was shown:
++// a future picture appeared, then the right ones, then that picture again (YouTube Shorts, one picture in three; vrep.py).
++// Here every picture given out stays held until 20 more were given (10 above 1080p: a 4K picture is 12 MB below 4 GB).
++#include <stdint.h>
++typedef void *P;
++extern P dlsym(P, const char *);
++#define DEF ((P)-2)
++#define ROOM 32
++static int32_t (*emit_)(P, P, int32_t, uint32_t, P);
++static P (*keep)(P);static void (*drop)(P);static unsigned long (*wide)(P), (*high)(P);
++static P ring[ROOM];static uint32_t head, tail;
++static int32_t emit(P s, P f, int32_t st, uint32_t fl, P image) {
++	if (!keep) {
++		drop = dlsym(DEF, "CFRelease");wide = dlsym(DEF, "CVPixelBufferGetWidth");high = dlsym(DEF, "CVPixelBufferGetHeight");keep = dlsym(DEF, "CFRetain");
++	}
++	if (image && keep && drop && wide && high) {
++		uint32_t most = wide(image) * high(image) > 1920 * 1088 ? 10 : 20;
++		ring[head++ % ROOM] = keep(image);
++		while (head - tail > most) drop(ring[tail++ % ROOM]);
++	}
++	return emit_(s, f, st, fl, image);
++}
++static P my_dlsym(P h, const char *name) {
++	P r = dlsym(h, name);const char *a = name, *b = "VTDecoderSessionEmitDecodedFrame";
++	while (*a && *a == *b) a++, b++;
++	if (*a == *b && r) { emit_ = r;return (P)emit; }
++	return r;
++}
++__attribute__((used, section("__DATA,__interpose"))) static struct { P a, b; } I[] = { { (P)my_dlsym, (P)dlsym } };
++/* 25/12: the hardware encoder for the apps (enc/camera_encode.c, hook/enc_init.c) */
++extern P dlopen(const char *, int);
++__attribute__((constructor)) static void also(void) { dlopen("/usr/lib/enc.dylib", 2); }
+diff --git a/tools/ios27/sensors/orientation.c b/tools/ios27/sensors/orientation.c
+index db2cfcb8..d306c30f 100644
+--- a/tools/ios27/sensors/orientation.c
++++ b/tools/ios27/sensors/orientation.c
+@@ -43,7 +43,6 @@
+ 
+ #include "../../../userland/src/hakios.sensors.h"
+ 
+-#define HOLD_US         300000
+ #define GRAVITY_MIN     0.75
+ #define COREMOTION      "/System/Library/Frameworks/CoreMotion.framework/CoreMotion"
+ 
+@@ -234,11 +233,17 @@ orientation_from(double x, double y, double z, uint64_t now_us)
+ 	ax = fx < 0 ? -fx : fx;
+ 	ay = fy < 0 ? -fy : fy;
+ 	az = fz < 0 ? -fz : fz;
+-	if (ay >= ax && ay >= az && ay > GRAVITY_MIN) {
++	/*
++	 * plane: how much of gravity is in the screen's plane (0 on a table, 1 standing). Upright counts from about 23 degrees of lean on;
++	 * on its side only when clearly turned, so that a phone held a little askew stays upright; on a table nothing turns.
++	 */
++	const double plane2 = fx * fx + fy * fy;
++	const bool side = orientation == 3 || orientation == 4;
++	if (plane2 > (side ? 0.36 : 0.45) * 1.0 && ax > (side ? 1.0 : 1.7) * ay) {
++		o = fx < 0 ? 4 : 3;     /* x > 0: the right edge down, top to the right = 3 (SpringBoard's landscapeRight); see the table above */
++	} else if (plane2 > 0.15 && ay > ax) {
+ 		o = fy < 0 ? 1 : 2;
+-	} else if (ax >= ay && ax >= az && ax > GRAVITY_MIN) {
+-		o = fx < 0 ? 4 : 3;  /* x > 0: the right edge down, top to the right = 3 (SpringBoard's landscapeRight); see the table above */
+-	} else if (az > GRAVITY_MIN) {
++	} else if (plane2 < 0.10 && az > GRAVITY_MIN) {
+ 		o = fz < 0 ? 5 : 6;
+ 	}
+ 	if (o == 0) {
+@@ -249,7 +254,7 @@ orientation_from(double x, double y, double z, uint64_t now_us)
+ 		since_us = now_us;
+ 		return;
+ 	}
+-	if (o != orientation && now_us - since_us >= HOLD_US) {
++	if (o != orientation && now_us - since_us >= (o == 3 || o == 4 ? 500000 : 250000)) {
+ 		orientation_changed(o);
+ 	}
+ }
+diff --git a/userland/src/audio_plugin.c b/userland/src/audio_plugin.c
+index abdaced0..3d1657ab 100644
+--- a/userland/src/audio_plugin.c
++++ b/userland/src/audio_plugin.c
+@@ -299,6 +299,14 @@ say(const char *format, ...)
+ 	write(2, line, (size_t)n);
+ }
+ 
++/*
++ * iOS 27's record route takes as many of the codec's channels as the iPhone's microphone has capsules, and refuses the
++ * whole input when there are fewer ("could not get input device", RoutingHandler_Record_N51.cpp): no app could record.
++ * So the codec has at least CODEC_CHANNELS, and the ones the phone has go round on them.
++ */
++#define CODEC_CHANNELS 4
++static UInt32 mic_channels = 1;         /* the kernel's, in a frame read from it */
++
+ static int mic_fd(void);
+ 
+ /*
+@@ -586,6 +594,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef
+ 		}
+ 	}
+ 	jack_watch();
++	CODEC->input_channels = CODEC_CHANNELS;
+ 	/* the microphones the kernel has for iOS (an older kernel refuses the question: the one, as before) */
+ 	{
+ 		struct hakios_mic_have have;
+@@ -594,7 +603,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef
+ 		    (have.channels == 1 || have.channels == 2) && (have.mics != mic_have.mics || have.channels != mic_have.channels ||
+ 		    have.comes != mic_have.comes)) {
+ 			mic_have = have;
+-			CODEC->input_channels = have.channels;
++			mic_channels = have.channels;
+ 			say("hakios: audio: the kernel has more microphones for iOS (mask %#x), %u channel%s%s\n", have.mics, have.channels,
+ 			    have.channels == 1 ? "" : "s", hakios_mic_input_jack(&have) ? "; a headset's is shown when one is plugged in" : "");
+ 		}
+@@ -1222,7 +1231,7 @@ codec_read(int16_t *samples, UInt32 frames)
+ 		pthread_mutex_unlock(&lock);
+ 	}
+ 	/* (in samples from here: with two channels a frame is two of them) */
+-	frames *= CODEC->input_channels;
++	frames *= mic_channels;
+ 	got = mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
+ 	have = got > 0 ? (UInt32)got / 2 : 0;
+ 
+@@ -1239,8 +1248,15 @@ codec_read(int16_t *samples, UInt32 frames)
+ 		memset(samples + have, 0, (size_t)(frames - have) * 2);
+ 		mic_short += mic_heard > 0;
+ 	}
+-	mic_frames += frames / CODEC->input_channels;
+-	mic_heard += have / CODEC->input_channels;
++	mic_frames += frames / mic_channels;
++	mic_heard += have / mic_channels;
++	for (UInt32 f = frames / mic_channels; f-- > 0; ) {
++		int16_t of[2] = { samples[f * mic_channels], samples[f * mic_channels + mic_channels - 1] };
++
++		for (UInt32 c = 0; c < CODEC->input_channels; c++) {
++			samples[f * CODEC->input_channels + c] = of[c & 1];
++		}
++	}
+ }
+ 
+ static unsigned bursts;          /* the actuator's: how many have begun (actuator_write()) */
+diff --git a/userland/src/camera_device.c b/userland/src/camera_device.c
+index 28247705..66634612 100644
+--- a/userland/src/camera_device.c
++++ b/userland/src/camera_device.c
+@@ -356,7 +356,7 @@ format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov
+ 
+ /* ---- the stream ------------------------------------------------------------------------------------- */
+ 
+-#define HELD    3               /* the moving pictures kept from the pool after they are given (see deliver) */
++#define HELD    4               /* the moving pictures kept from the pool after they are given (see deliver) */
+ 
+ struct output {
+ 	const char *    name;
+@@ -412,7 +412,7 @@ static const struct camera {
+ #ifdef HAKIOS_CAMERA_N104
+ 	/* iOS 27 (N104's plist): the streams offer tools/ios27/camera/camera_formats.c's formats; the lenses are the iPhone X's */
+ 	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.0, 1.8, 1.22, 65.0,
+-	  { { 4224, 3168, 60 }, { 4224, 2384, 60 } }, 0, 1, 0 },  /* "Photo", "Video-60" */
++	  { { 4224, 3168, 60 }, { 4224, 2384, 60 } }, 0, 1, 2 },  /* "Photo", "Video-60" */
+ 	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", false, 2.87, 2.2, 1.0, 70.0,
+ 	  { { 4032, 3024, 30 }, { 4032, 2272, 30 } }, 0, 1, 0 },  /* "Photo", "Video-30" */
+ #else
+@@ -484,6 +484,7 @@ struct stream {
+ 	CFDictionaryRef colour_info;    /* from VideoOutputsColorInfo */
+ 	CFDictionaryRef metadata;       /* the last frame's (frame_metadata()), for a buffer that has none of its own */
+ 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
++	uint64_t        still_firsts;   /* bit i: the i-th of stills_wanted to come is a photograph; clear: blank, of its burst */
+ 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
+ 	int             format_index;
+ 	double          min_fps, max_fps;
+@@ -784,6 +785,17 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 				continue;
+ 			}
+ 			out = &s->out[k];
++			/* ({RetainedBufferCount = 5} alone, before a photograph: a change of the configuration there is, whose
++			 * pool stays; taken as the whole of it, the second photograph had no pool and never came) */
++			if (configs && out->config != NULL && CFGetTypeID(values[i]) == CFDictionaryGetTypeID() &&
++			    CFDictionaryGetCount(values[i]) == 1 && CFDictionaryContainsKey(values[i], CFSTR("RetainedBufferCount"))) {
++				CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, out->config);
++
++				CFDictionaryApplyFunction(values[i], copy_entry, m);
++				CFRelease(out->config);
++				out->config = m;
++				continue;
++			}
+ 			if (configs) {
+ 				if (out->config != NULL) {
+ 					CFRelease(out->config);
+@@ -818,11 +830,23 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 		/*
+ 		 * The shutter: the capture graph's still image coordinator asks for a photograph by writing
+ 		 * this, with what it wants of it (how many pictures, the flash, the settings' number by which
+-		 * it will know the frames again). One frame of the sensor goes to the StillImage output for
+-		 * each ask.
++		 * it will know the frames again). A fused photograph is a burst (PreBracketFrameCaptureParams and
++		 * an entry of UnifiedBracketedCaptureParams for each frame: 5), and the graph, the stream's owner and
++		 * the coordinator all wait for every one of them. The first is the photograph; the others are given
++		 * blank (nothing drawn: STILL_BLANK on the buffer) and left out where the fusion would be (ub_render).
+ 		 */
++		unsigned frames = 0;
++
++		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
++			CFTypeRef list = CFDictionaryGetValue(value, CFSTR("UnifiedBracketedCaptureParams"));
++
++			frames = CFDictionaryContainsKey(value, CFSTR("PreBracketFrameCaptureParams")) ? 1 : 0;
++			frames += list != NULL && CFGetTypeID(list) == CFArrayGetTypeID() ? (unsigned)CFArrayGetCount(list) : 0;
++		}
++		frames = frames < 1 ? 1 : frames > 12 ? 12 : frames;
+ 		pthread_mutex_lock(&s->lock);
+-		s->stills_wanted++;
++		s->still_firsts |= 1ull << (s->stills_wanted & 63);
++		s->stills_wanted += frames;
+ 		pthread_mutex_unlock(&s->lock);
+ 		say_once("stream: a photograph asked for", key, value);
+ 		return 0;
+@@ -1053,6 +1077,8 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
+ 	return m;
+ }
+ 
++#define STILL_BLANK CFSTR("hakios.still.blank")
++
+ /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
+ static bool
+ deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+@@ -1061,6 +1087,22 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
+ 	CVPixelBufferRef pb = NULL;
+ 	uint32_t pf, width, height;
+ 
++	/*
++	 * The graph takes the pictures into queues with no end: when it is slower than the camera they pile up there, each later
++	 * on the screen than the one before, until the memory is gone (25 December 2026: 400 pictures, 1.1 GB, in two minutes).
++	 * The one given HELD pictures ago still in its hands: this one is left out (never more than three in a row).
++	 */
++	if (strcmp(out->name, "StillImage") != 0 && out->held[out->held_next] != NULL && CFGetRetainCount(out->held[out->held_next]) > 1) {
++		static unsigned skipped, row;
++
++		if (++skipped % 100 == 1) {
++			say("%s: the graph is behind: a picture left out (%u so far)", out->name, skipped);
++		}
++		if (++row <= 3) {
++			return false;
++		}
++		row = 0;
++	}
+ 	/*
+ 	 * (LOCK: the stream's, taken here for the graph's pool and for its handler and nothing else, the picture made
+ 	 * without it -- a photograph made on its own queue, the frames going on meanwhile; NULL: the caller holds it)
+@@ -1099,11 +1141,18 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
+ 	CVPixelBufferLockBaseAddress(draw, 0);
+ 
+ 	uint32_t drawn = draw == pb ? pf : PF_420F;
+-	struct render_job job = { isp, f, raw, draw, drawn, width, height, 8, strcmp(out->name, "StillImage") == 0 && drawn != PF_BGRA };
++	struct render_job job = { isp, f, raw, draw, drawn, width, height, strcmp(out->name, "StillImage") == 0 ? 8 : 4, strcmp(out->name, "StillImage") == 0 && drawn != PF_BGRA };
+ 	uint64_t began = mach_absolute_time();
+ 
+-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
+-	if (job.still) {
++	bool blank = job.still && !(s->still_firsts & 1);
++
++	if (!blank) {
++		dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
++	}
++	if (strcmp(out->name, "StillImage") == 0) {
++		CVBufferSetAttachment(pb, STILL_BLANK, blank ? kCFBooleanTrue : kCFBooleanFalse, kCVAttachmentMode_ShouldPropagate);
++	}
++	if (job.still && !blank) {
+ 		static mach_timebase_info_data_t tb;
+ 
+ 		if (tb.denom == 0) {
+@@ -1850,8 +1899,10 @@ worker_give(struct work *w, const struct hakios_camera_frame *f, const uint8_t *
+ 			still = false;
+ 		} else if (still) {
+ 			say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1, __ATOMIC_RELAXED));
++			{ extern void hakios_dump_later(void); hakios_dump_later(); }
+ 		}
+ 		if (still) {
++			s->still_firsts >>= 1;
+ 			s->stills_wanted--;
+ 		}
+ 	}
+diff --git a/userland/src/camera_isp.c b/userland/src/camera_isp.c
+index 8695f5de..57b8e112 100644
+--- a/userland/src/camera_isp.c
++++ b/userland/src/camera_isp.c
+@@ -1248,6 +1248,254 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
+ 	return true;
+ }
+ 
++/*
++ * The magnified preview once more, with NEON (25 December 2026, the S9+ under iOS 27: render_nv12_magnified() took 105 ms
++ * of processor a frame, three cores at 30 a second, and the preview reached the screen 21 times a second). The same
++ * picture -- the pipeline once per cell, to 8 bits, then the cells blown up -- but the cells are made into Y, Cb and Cr
++ * at once, so that one value is blown up per pixel instead of three, and the two colour differences at half the size,
++ * which is all that NV12 holds. Within a step or two of render_nv12_magnified() (cam/qtest.c compares them).
++ */
++#include <arm_neon.h>
++struct q_cols {                 /* eight pixels of a line: where their cells start and which of 16 each takes */
++	uint32_t base;
++	uint8_t i0[8], i1[8], w0[8], w1[8];
++};
++enum { Q_MAX = 4096 };
++struct q_mem {
++	struct q_cols luma[Q_MAX / 8 + 1], chroma[Q_MAX / 16 + 1];
++	uint8_t top[Q_MAX * 5 / 2 + 32], bottom[Q_MAX * 5 / 2 + 32];
++	uint16_t idx[3][Q_MAX + 16];
++	uint8_t rgb[3][Q_MAX + 16];
++	uint8_t cell_line[3][Q_MAX + 32];
++	float gain[3][Q_MAX + 8];
++	uint8_t y[2][Q_MAX + 16], uv[2][Q_MAX + 16];    /* the two lines of cells at hand, blown up across (by the line's last bit) */
++	uint8_t out[Q_MAX + 16];
++};
++
++static uint32_t
++q_columns(struct q_cols *t, uint32_t n, uint32_t step, bool turned, uint32_t x0, uint32_t cw, uint32_t width, uint32_t cells_w,
++    uint32_t *lo, uint32_t *hi)
++{
++	uint32_t c[8], groups = (n + 7) / 8;
++
++	for (uint32_t g = 0; g < groups; g++) {
++		uint32_t base = ~0u;
++
++		for (uint32_t k = 0; k < 8; k++) {
++			uint32_t x = g * 8 + k < n ? g * 8 + k : n - 1;
++			float at = (x + 0.5f) * step;
++
++			at = turned ? width - at : at;
++			at = at < 0 ? 0 : at;
++			float fx = x0 + at * cw / width - 0.5f;
++
++			c[k] = fx < 0 ? 0 : (uint32_t)fx;
++			c[k] = c[k] > cells_w - 2 ? cells_w - 2 : c[k];
++			float w = fx - c[k];
++
++			t[g].w1[k] = (uint8_t)((w < 0 ? 0 : w > 1 ? 1 : w) * 128 + 0.5f);
++			t[g].w0[k] = (uint8_t)(128 - t[g].w1[k]);
++			base = c[k] < base ? c[k] : base;
++			*lo = c[k] < *lo ? c[k] : *lo;
++			*hi = c[k] + 1 > *hi ? c[k] + 1 : *hi;
++		}
++		t[g].base = base;
++		for (uint32_t k = 0; k < 8; k++) {
++			uint32_t d = c[k] - base;
++
++			d = d > 14 ? 14 : d;    /* (never: a picture bigger than its cells) */
++			t[g].i0[k] = (uint8_t)d;
++			t[g].i1[k] = (uint8_t)(d + 1);
++		}
++	}
++	return groups;
++}
++
++static inline uint8x8_t
++q_across(const uint8_t *cells, const struct q_cols *t)
++{
++	uint8x16_t s = vld1q_u8(cells + t->base);
++	uint16x8_t v = vmull_u8(vqtbl1_u8(s, vld1_u8(t->i0)), vld1_u8(t->w0));
++
++	return vrshrn_n_u16(vmlal_u8(v, vqtbl1_u8(s, vld1_u8(t->i1)), vld1_u8(t->w1)), 7);
++}
++
++/* eight pixels (ten bytes) of a line as steps above black */
++static inline int16x8_t
++q_unpack(const uint8_t *p)
++{
++	static const uint8_t high[8] = { 0, 1, 2, 3, 5, 6, 7, 8 }, low[8] = { 4, 4, 4, 4, 9, 9, 9, 9 };
++	static const int16_t down[8] = { 0, -2, -4, -6, 0, -2, -4, -6 };
++	uint8x16_t s = vld1q_u8(p);
++	uint16x8_t h = vshll_n_u8(vqtbl1_u8(s, vld1_u8(high)), 2);
++	uint16x8_t l = vandq_u16(vshlq_u16(vmovl_u8(vqtbl1_u8(s, vld1_u8(low))), vld1q_s16(down)), vdupq_n_u16(3));
++
++	return vsubq_s16(vreinterpretq_s16_u16(vorrq_u16(h, l)), vdupq_n_s16(64));
++}
++
++/* a line of cells, lo to hi, as Y, Cb and Cr (cell_line[][cx], cx the sensor's own column) */
++static void
++q_cells(struct q_mem *q, const struct isp *isp, const struct pipe *p, const struct hakios_camera_frame *f, const uint8_t *raw,
++    uint32_t cy, uint32_t lo, uint32_t hi, int r, int b, const int32_t *k, int32_t oy)
++{
++	const uint8_t *line = raw + (size_t)cy * 2 * f->stride;
++	uint32_t cells_w = f->width / 2, cells_h = f->height / 2, first = lo & ~3u, last = hi | 3;
++	size_t from = (size_t)(first / 2) * 5, bytes = (size_t)((last + 1 - first) / 2) * 5;
++	int g1 = 0, g2;
++
++	bytes = from + bytes > f->stride ? f->stride - from : bytes;
++	memcpy(q->top, line + from, bytes);
++	memcpy(q->bottom, line + from + f->stride, bytes);
++	while (g1 == r || g1 == b) {
++		g1++;
++	}
++	g2 = 6 - r - b - g1;
++	bool shaded = isp->lsc.on;
++
++	if (shaded) {
++		float v_pos = (float)cy / (cells_h - 1), g[3];
++
++		for (uint32_t cx = first; cx <= last; cx++) {
++			lsc_at(isp, (float)cx / (cells_w - 1), v_pos, g);
++			q->gain[0][cx] = g[0], q->gain[1][cx] = g[1], q->gain[2][cx] = g[2];
++		}
++	}
++	float32x4_t clip = vdupq_n_f32(p->clip), half = vdupq_n_f32(0.5f);
++	int32x4_t most = vdupq_n_s32(4095), none = vdupq_n_s32(0);
++
++	for (uint32_t cx = first, at = 0; cx <= last; cx += 4, at += 10) {
++		int16x8_t t = q_unpack(q->top + at), u = q_unpack(q->bottom + at);
++		int16x4_t v[4] = { vget_low_s16(vuzp1q_s16(t, t)), vget_low_s16(vuzp2q_s16(t, t)), vget_low_s16(vuzp1q_s16(u, u)),
++			vget_low_s16(vuzp2q_s16(u, u)) };
++		float32x4_t c[3] = { vcvtq_f32_s32(vmovl_s16(v[r])), vmulq_f32(vcvtq_f32_s32(vaddl_s16(v[g1], v[g2])), half),
++			vcvtq_f32_s32(vmovl_s16(v[b])) };
++
++		for (int j = 0; j < 3; j++) {
++			if (shaded) {
++				c[j] = vmulq_f32(c[j], vld1q_f32(&q->gain[j][cx]));
++			}
++			c[j] = vminq_f32(vmulq_n_f32(c[j], p->wb[j]), clip);
++		}
++		for (int j = 0; j < 3; j++) {
++			float32x4_t o = p->identity ? c[j] : vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(c[0], p->m[j][0]), c[1], p->m[j][1]), c[2], p->m[j][2]);
++			int32x4_t i = vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(o, half)), none), most);
++
++			vst1_u16(&q->idx[j][cx], vmovn_u32(vreinterpretq_u32_s32(i)));
++		}
++	}
++	for (int j = 0; j < 3; j++) {
++		const uint16_t *i = q->idx[j];
++		uint8_t *o = q->rgb[j];
++
++		for (uint32_t cx = lo; cx <= hi; cx++) {
++			o[cx] = isp->gamma[i[cx]];
++		}
++	}
++	const uint8_t *R = q->rgb[0], *G = q->rgb[1], *B = q->rgb[2];
++	const int32_t oc = (128 << 16) + (1 << 15) - 1;
++
++	for (uint32_t cx = lo; cx <= hi; cx += 8) {     /* (the lines have room for 16 more) */
++		uint16x8_t w[3] = { vmovl_u8(vld1_u8(R + cx)), vmovl_u8(vld1_u8(G + cx)), vmovl_u8(vld1_u8(B + cx)) };
++
++		for (int j = 0; j < 3; j++) {
++			int32x4_t a = vdupq_n_s32(j == 0 ? oy : oc), z = a;
++
++			for (int i = 0; i < 3; i++) {
++				a = vmlaq_n_s32(a, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w[i]))), k[3 * j + i]);
++				z = vmlaq_n_s32(z, vreinterpretq_s32_u32(vmovl_high_u16(w[i])), k[3 * j + i]);
++			}
++			vst1_u8(q->cell_line[j] + cx, vqmovn_u16(vcombine_u16(vqshrun_n_s32(a, 16), vqshrun_n_s32(z, 16))));
++		}
++	}
++	for (int j = 0; j < 3; j++) {
++		memset(q->cell_line[j] + hi + 1, q->cell_line[j][hi], 16);
++	}
++}
++
++static void
++q_down(uint8_t *restrict out, const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t n)
++{
++	uint8x8_t w1 = vdup_n_u8((uint8_t)w), w0 = vdup_n_u8((uint8_t)(128 - w));
++
++	for (uint32_t x = 0; x < n; x += 16) {
++		uint8x16_t p = vld1q_u8(a + x), q = vld1q_u8(b + x);
++
++		vst1q_u8(out + x, vcombine_u8(vrshrn_n_u16(vmlal_u8(vmull_u8(vget_low_u8(p), w0), vget_low_u8(q), w1), 7),
++		    vrshrn_n_u16(vmlal_u8(vmull_u8(vget_high_u8(p), w0), vget_high_u8(q), w1), 7)));
++	}
++}
++
++/* a place down the sensor: its line of cells and the next one's weight, 0-128 */
++static inline uint32_t
++q_row(float at, bool turned, uint32_t y0, uint32_t ch, uint32_t height, uint32_t cells_h, uint32_t *w)
++{
++	at = turned ? height - at : at;
++	float fy = y0 + (at < 0 ? 0 : at) * ch / height - 0.5f;
++	uint32_t c = fy < 0 ? 0 : (uint32_t)fy;
++
++	c = c > cells_h - 2 ? cells_h - 2 : c;
++	float t = fy - c;
++
++	*w = (uint32_t)((t < 0 ? 0 : t > 1 ? 1 : t) * 128 + 0.5f);
++	return c;
++}
++
++static bool
++render_nv12_quick(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
++    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
++{
++	static const int32_t full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
++	static const int32_t video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };
++	static __thread struct q_mem *q;
++	const int32_t *k = video_range ? video : full, oy = (video_range ? 16 << 16 : 0) + (1 << 15);
++	uint32_t x0, y0, cw, ch, cells_w = f->width / 2, cells_h = f->height / 2, lo = ~0u, hi = 0;
++	int64_t held[2] = { -1, -1 };
++	struct pipe p;
++	int r, b;
++
++	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
++	if (isp_reference || !(cw < width && ch < height) || width > Q_MAX || cells_w > Q_MAX || cells_w < 8 || cells_h < 2 ||
++	    f->stride < f->width / 4 * 5) {
++		return false;
++	}
++	if (q == NULL && (q = malloc(sizeof(*q))) == NULL) {
++		return false;
++	}
++	uint32_t n = q_columns(q->luma, width, 1, isp->turned, x0, cw, width, cells_w, &lo, &hi);
++	uint32_t half = (width + 1) / 2, m = q_columns(q->chroma, half, 2, isp->turned, x0, cw, width, cells_w, &lo, &hi);
++
++	cell_places(f->bayer, &r, &b);
++	pipe_init(isp, &p);
++	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
++		uint32_t rows = row + 1 < height ? 2 : 1;
++
++		for (uint32_t l = 0; l < rows + 1; l++) {       /* the pair's lines of Y, then the one of Cb and Cr */
++			bool colour = l == rows;
++			uint32_t w, c = q_row(colour ? row + 1.0f : row + l + 0.5f, isp->turned, y0, ch, height, cells_h, &w);
++
++			for (uint32_t e = c; e <= c + 1; e++) {
++				if (held[e & 1] == (int64_t)e) {
++					continue;
++				}
++				held[e & 1] = e;
++				q_cells(q, isp, &p, f, raw, e, lo, hi, r, b, k, oy);
++				for (uint32_t g = 0; g < n; g++) {
++					vst1_u8(q->y[e & 1] + 8 * g, q_across(q->cell_line[0], &q->luma[g]));
++				}
++				for (uint32_t g = 0; g < m; g++) {
++					uint8x8x2_t two = { { q_across(q->cell_line[1], &q->chroma[g]), q_across(q->cell_line[2], &q->chroma[g]) } };
++
++					vst2_u8(q->uv[e & 1] + 16 * g, two);
++				}
++			}
++			q_down(q->out, colour ? q->uv[c & 1] : q->y[c & 1], colour ? q->uv[(c + 1) & 1] : q->y[(c + 1) & 1], w,
++			    colour ? 2 * half : width);
++			memcpy(colour ? uv + (size_t)(row / 2) * uv_stride : y + (size_t)(row + l) * y_stride, q->out, colour ? 2 * half : width);
++		}
++	}
++	return true;
++}
++
+ void
+ isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+@@ -1257,6 +1505,9 @@ isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, cons
+ 	if (width > 8192) {
+ 		return;
+ 	}
++	if (render_nv12_quick(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range)) {
++		return;
++	}
+ 	if (getenv("HAKIOS_ISP_SLOW") == NULL &&
+ 	    render_nv12_magnified(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range)) {
+ 		return;

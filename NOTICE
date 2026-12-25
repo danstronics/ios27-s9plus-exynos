@@ -1,0 +1,17 @@
+iOS 27 on the Galaxy S9+ (Exynos)
+
+This repository contains patches and scripts. It contains no Apple software and no device firmware.
+
+Based on:
+- Scion kernel, https://github.com/Scion-Project/scion-kernel, commit 5a71d08647b47ae160189fb4e99faa44806682f5
+- Scion's XNU branch, https://github.com/Scion-Project/xnu, commit 1d68d4d47249369fdaaae949750a8960d7f9471d
+- Apple's XNU (APSL-2.0), HakiOS, Mesa, Linux's brcmfmac and FreeBSD's LinuxKPI, under the notices those projects carry
+
+Patches follow the licence of the files they change: APSL-2.0 (LICENSE.APSL) for the kernel and drivers, and the licence stated by
+Scion's LICENSE, by directory, for the rest. New files follow the directory they are added to.
+
+Samsung's camera sensor tables (GPL-2.0) are downloaded by Scion's scripts when you build. They are not included here, and no kernel
+binary is distributed.
+
+Apple, iOS and iPhone are trademarks of Apple Inc. Samsung and Galaxy are trademarks of Samsung Electronics. This project is not
+affiliated with either company.
