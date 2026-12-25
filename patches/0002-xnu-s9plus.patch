@@ -4052,7 +4052,7 @@ index a7d5287..2305a73 100644
  		gSweetTouch->touch(finger, down != 0, x, y);
  	}
 diff --git a/iokit/Kernel/arm/hid/SweetHIDSensors.cpp b/iokit/Kernel/arm/hid/SweetHIDSensors.cpp
-index 0c3e620..31268a6 100644
+index 0c3e620..178eba2 100644
 --- a/iokit/Kernel/arm/hid/SweetHIDSensors.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHIDSensors.cpp
 @@ -45,6 +45,7 @@
@@ -4074,7 +4074,37 @@ index 0c3e620..31268a6 100644
  static uint32_t
  sensors_mask(void)
  {
-@@ -321,6 +326,12 @@ SweetHIDAccelerometer::make(const struct hakios_sensor_sample *s)
+@@ -154,6 +159,7 @@ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ protected:
+ 	virtual int judge(const struct hakios_sensor_sample *s, uint64_t now_us, IOHIDEvent **event) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyMatchingEvent(OSDictionary *matching) APPLE_KEXT_OVERRIDE;
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return SHUB_HID_USAGE_AMBIENT_LIGHT; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 5; }
+ 	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 200000; }
+@@ -210,6 +216,21 @@ static SweetHIDBarometer *gBarometer;
+ static void
+ sensors_tap(const struct hakios_sensor_sample *s)
+ {
++	static struct hakios_sensor_sample light;       /* the last light, given again when the hub has none */
++	static bool light_again;
++
++	if (s->type == HAKIOS_SENSOR_LIGHT) {
++		light = *s;
++		light_again = true;
++	} else if (light_again && gLight != NULL && s->type == HAKIOS_SENSOR_ACCEL && s->time > light.time) {
++		uint64_t ns;
++
++		absolutetime_to_nanoseconds(s->time - light.time, &ns);
++		if (ns >= 1000000000ULL) {
++			light.time = s->time;
++			gLight->reading(&light);
++		}
++	}
+ 	if (s->type == HAKIOS_SENSOR_ACCEL && gAccelerometer != NULL) {
+ 		gAccelerometer->sample(s);
+ 	} else if (s->type == HAKIOS_SENSOR_GYRO && gGyroscope != NULL) {
+@@ -321,6 +342,12 @@ SweetHIDAccelerometer::make(const struct hakios_sensor_sample *s)
  {
  	/* counts * range / 32768 g, the sign turned, in 16.16: counts * range * 2 */
  	int32_t k = -2 * (s->scale > 0 ? s->scale : 8);
@@ -4087,6 +4117,41 @@ index 0c3e620..31268a6 100644
  
  	return IOHIDEvent::accelerometerEvent(s->time, (IOFixed)(s->v[0] * k), (IOFixed)(s->v[1] * k), (IOFixed)(s->v[2] * k));
  }
+@@ -437,6 +464,18 @@ SweetHIDAmbientLight::start(IOService *provider)
+ 	if (!startEnvironment(provider, SENSORS_LIGHT, "ambient light sensor", kIOHIDEventTypeAmbientLightSensor, false)) {
+ 		return false;
+ 	}
++	/* what CoreBrightness reads of an iPhone's light sensor before it takes one; the set and the values are the ones
++	 * of github.com/UniXNU/QcomQshSensors (QcomQshAlsHidCore.h) */
++	setProperty("Built-In", true);
++	setProperty("HIDServiceSupport", true);
++	setProperty("Placement", 1ULL, 32);
++	setProperty("Orientation", 1ULL, 32);
++	setProperty("SensorLocation", 0x101ULL, 32);
++	setProperty("ALSSensorType", 8ULL, 32);
++	setProperty("ALSFastIntegrationTime", 100000ULL, 32);
++	setProperty("ALSSuperFastIntegrationTime", 99000ULL, 32);
++	setProperty("ALSSlowIntegrationTime", 250000ULL, 32);
++	setProperty("SensorPropertySupported", 1ULL, 32);
+ 	gLight = this;
+ 	hakios_ssp_tap(sensors_tap);
+ 	registerService();
+@@ -444,6 +483,15 @@ SweetHIDAmbientLight::start(IOService *provider)
+ 	return true;
+ }
+ 
++IOHIDEvent *
++SweetHIDAmbientLight::copyMatchingEvent(OSDictionary *matching)
++{
++	OSNumber *type = matching ? OSDynamicCast(OSNumber, matching->getObject("EventType")) : NULL;
++
++	return type != NULL && type->unsigned32BitValue() != kIOHIDEventTypeAmbientLightSensor ? NULL :
++	       copyEvent(kIOHIDEventTypeAmbientLightSensor);
++}
++
+ int
+ SweetHIDAmbientLight::judge(const struct hakios_sensor_sample *s, uint64_t now_us, IOHIDEvent **event)
+ {
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 index 58d0c44..9b2f047 100644
 --- a/osfmk/arm/pmap/pmap.c

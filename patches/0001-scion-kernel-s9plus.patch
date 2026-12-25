@@ -6904,3 +6904,53 @@ index 4488e7bc..17d6712e 100644
  
  SB7_NOLIB void *memcpy(void *d, const void *s, size_t n)
  {
+diff --git a/drivers/input/ssp/hakios.ssp_console.c b/drivers/input/ssp/hakios.ssp_console.c
+index 43307db..869f228 100644
+--- a/drivers/input/ssp/hakios.ssp_console.c
++++ b/drivers/input/ssp/hakios.ssp_console.c
+@@ -253,6 +253,21 @@ hakios_ssp_console(const char *arg)
+ 		console_cmd_pending = true;
+ 		return;
+ 	}
++	if (strncmp(arg, "light ", 6) == 0) {
++		extern volatile int32_t fake_lux;
++		extern volatile uint64_t fake_lux_until_ns;
++		const char *p = arg + 6;
++		long lux = strtol(p, (char **)&p, 10), sec;
++
++		while (*p == ' ') {
++			p++;
++		}
++		sec = strtol(p, NULL, 10);
++		fake_lux = (int32_t)lux;
++		fake_lux_until_ns = now_ns() + (uint64_t)(sec > 0 && sec < 3600 ? sec : 10) * NSEC_PER_SEC;
++		say("sensors: the light sensor says %ld lux for %ld s\n", lux, sec);
++		return;
++	}
+ 	if (strncmp(arg, "fake ", 5) == 0) {
+ 		long v[4] = { 0, 0, 0, 10 };
+ 		const char *p = arg + 5;
+diff --git a/drivers/input/ssp/hakios.ssp_samples.c b/drivers/input/ssp/hakios.ssp_samples.c
+index 91e446c..9a82c5f 100644
+--- a/drivers/input/ssp/hakios.ssp_samples.c
++++ b/drivers/input/ssp/hakios.ssp_samples.c
+@@ -154,6 +154,9 @@ int q_readers;
+  */
+ volatile int32_t fake_v[3];
+ volatile uint64_t fake_until_ns;
++/* "sensors light LUX S": for S seconds the light sensor reads LUX */
++volatile int32_t fake_lux;
++volatile uint64_t fake_lux_until_ns;
+ 
+ /* Convert a sample to the units of sys/hakios.sensors.h. False for sensors that are not passed to user space. */
+ static bool
+@@ -196,6 +199,9 @@ convert(const struct shub_sample *s, struct hakios_sensor_sample *o)
+ 	case SSP_LIGHT:
+ 		o->type = HAKIOS_SENSOR_LIGHT;
+ 		ssp_light_sample(d, o->v);
++		if (now_ns() < fake_lux_until_ns) {
++			o->v[0] = fake_lux;
++		}
+ 		return true;
+ 	case SSP_PROXIMITY:
+ 		o->type = HAKIOS_SENSOR_PROXIMITY;

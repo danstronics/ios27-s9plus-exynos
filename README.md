@@ -14,6 +14,7 @@ Tested on one phone, with builds up to 25 December 2026.
 | --- | --- |
 | Graphics | Metal on the Mali-G72; Liquid Glass works |
 | Touch | Works, including double tap to wake |
+| Auto-brightness | Works with the phone's light sensor |
 | Wi-Fi | Works |
 | Sound, microphone | Work |
 | Camera | Photos work. Video records at 720p, H.264, through the phone's hardware encoder |
