@@ -1,8 +1,8 @@
 # iOS 27 on the Galaxy S9+ (Exynos)
 
-Christmas 2026 release. iOS 27.2.1 (24B156) on the Samsung **SM-G965F / star2lte / Exynos 9810 / Mali-G72**, built on the [Scion kernel](https://github.com/Scion-Project/scion-kernel). This repository holds what the S9+ needs on top of it: a kernel patch, system libraries, small system changes and **looksmgr**, a built-in app for resolution and visual effects.
+iOS 27.2.1 (24B156) on the Samsung **SM-G965F / star2lte / Exynos 9810 / Mali-G72**, built on the [Scion kernel](https://github.com/Scion-Project/scion-kernel). This repository holds what the S9+ needs on top of it: a kernel patch, system libraries, small system changes and **looksmgr**, a built-in app for resolution and visual effects.
 
-**This is experimental, and it is not a ready-to-flash ROM.** You build the system on a Mac, from your own copy of Apple's restore image. Installing it erases Android's data partition. No Apple file, Samsung firmware or prebuilt boot image is included here, because they cannot be redistributed.
+**This is experimental, and it is not a ready-to-flash ROM.** There are no ready-made downloads: you build the system on a Mac, from your own copy of Apple's restore image. Installing it erases Android's data partition. Apple files and Samsung firmware are not included, because they cannot be redistributed. [docs/PROPRIETARY-FILES.md](docs/PROPRIETARY-FILES.md) says where to get each one.
 
 The earlier iOS 16.5 work is in [ios-s9plus-exynos](https://github.com/danstronics/ios-s9plus-exynos).
 
@@ -20,25 +20,26 @@ Tested on one phone, with builds up to 25 December 2026.
 | Video playback | Hardware decoding, used by YouTube in Safari |
 | Apps | 47 Apple apps opened one by one. IPA files install |
 | App Store | The catalogue loads. Signing in and downloading are not tested |
-| Bluetooth | Turns on and finds devices. Pairing and audio are not tested |
+| Bluetooth | Turns on and off, and finds devices. Pairing and audio are not tested |
 | Charging | Works, about 1400 mA input |
 
 ## Speed
 
-Average time per frame while scrolling, at 1170 × 2406 with a cool phone. 60 FPS needs 16.7 ms.
+Average time per frame during fast scrolling on 25 December 2026, in milliseconds. 60 FPS needs 16.7 ms.
 
-| Screen | ms per frame | About |
+| Screen | 828 × 1702 (default), two runs | 1170 × 2406 |
 | --- | --- | --- |
-| Settings, Calendar | 16.7–16.8 | 60 FPS |
-| App Library | 17.0 | 59 FPS |
-| Safari | 17.6 | 57 FPS |
-| Home | 18.3 | 55 FPS, with occasional hitches |
-| Photos | 18.9 | 53 FPS |
-| Notes, App Store | 20–21 | 48–50 FPS |
-| Maps | 21.7 | 46 FPS |
-| Weather | 25.7 | 39 FPS (few frames measured) |
+| Calendar | 16.7, 16.7 | 16.7 |
+| App Library | 16.6, 17.7 | 17.0 |
+| Home | 18.4, 17.1 | 18.3 |
+| Safari | 18.1, 18.6 | 17.6 |
+| Settings | 18.6, 18.7 | 16.8 |
+| Maps | 19.4, 18.9 | 21.7 |
+| Photos | 19.0, 19.6 | 18.9 |
+| Notes | 20.3, 19.1 | 20.1 |
+| App Store | 21.8, 28.9 | 20–21 |
 
-1170 × 2406 can feel slow in daily use, so the build starts at 828 × 1702. That size has not been measured with this version yet. When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
+Most frames arrive on time. Every screen except Calendar also had some pauses of 50 ms or more, which you can notice. The lower resolution clearly helped only in Maps, so elsewhere the limit is probably the CPU. The first 828 × 1702 run used a kernel built only from this repository. The second was started two minutes after a restart. When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
 
 ## looksmgr
 
@@ -47,8 +48,6 @@ An app on the Home screen with:
 - **Resolution:** Low (828 × 1702) or High (1170 × 2406). Changing it needs a restart.
 - **Liquid Glass:** Clear, Half or Tinted.
 - **Reduce Transparency** and **Reduce Motion.**
-
-If you already run this port, you can install `looksmgr.ipa` from the release page instead. Changing the resolution needs the kernel from this repository.
 
 ## Known problems
 
@@ -62,7 +61,11 @@ If you already run this port, you can install `looksmgr.ipa` from the release pa
 
 ## Install
 
-See [INSTALL.md](INSTALL.md). What was checked for this release, and what was not, is in [TESTING.md](TESTING.md).
+1. [docs/PROPRIETARY-FILES.md](docs/PROPRIETARY-FILES.md): the files you must supply, and how to check them
+2. [INSTALL.md](INSTALL.md): build and install
+3. [TESTING.md](TESTING.md): what was checked, and what was not
+
+**Using Codex or Claude Code?** Open this repository in it and ask it to build iOS for your S9+. [AGENTS.md](AGENTS.md) gives it the steps, the checks and the safety rules.
 
 ## Credits and licences
 

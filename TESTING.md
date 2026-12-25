@@ -1,22 +1,25 @@
 # What was checked
 
-25 December 2026, for this release.
+25 December 2026, on one SM-G965F.
 
 ## Checked
 
-- **Clean kernel build.** The patches were applied to fresh clones of the public Scion repositories, and `scripts/build-kernel.sh` built the kernel on an Apple silicon Mac with Xcode 27.2. The build step took about 10 minutes.
-- **Comparison with the test phone.** The clean kernel has every symbol of the kernel running on the phone, plus one: `power_save`. It comes from the Wi-Fi driver, which the clean build makes from newer Scion sources.
+- **Clean kernel build.** The patches were applied to fresh clones of the public Scion repositories, and `scripts/build-kernel.sh` built the kernel on an Apple silicon Mac with Xcode 27.2.
+- **That kernel starts on the phone**, with the boot line of this repository. The Home screen, widgets, Liquid Glass, Wi-Fi, scrolling in nine screens and opening the Camera were checked over about 30 minutes. The phone already had a working iOS root.
+- **Loader.** Built from the public sources, it is identical to the one the test phone uses.
 - **System libraries and looksmgr** build from the source in this repository.
-- **The `99-zs9plus.sh` root step** was applied to a copy of an iOS 27.2.1 S9+ root, run a second time, then undone. After the undo, the changed parts of the shared cache and `VirtualAudio` were back to their original contents.
-- **Boot line.** With this root's libraries it fits the 607-byte limit.
-- **looksmgr on the phone.** Installed as an IPA under another bundle identifier, its resolution setting was changed and the phone restarted at 828 × 1702.
-- **Double tap to wake on the phone.** Quick simulated taps woke the screen and slow ones did not.
+- **The `99-zs9plus.sh` root step** was applied to a copy of an iOS 27.2.1 S9+ root, run a second time, then undone. The changed system programs were then identical to the originals.
+- **Bluetooth.** Turned on, off and on again in Settings without a crash. It found a nearby device.
+- **`scripts/pull-from-phone.sh`** on the phone. With the files it copied, `fetch-firmware.sh` accepted 16 of the 24 firmware files and downloaded the other 8. All 24 checksums matched.
+- **Double tap to wake.** Quick simulated taps woke the screen and slow ones did not.
+- **looksmgr**, installed as an IPA: its resolution setting was changed and the phone restarted at 828 × 1702.
 
 ## Not checked
 
-- **The clean-built kernel has not been booted.** The phone runs the same source changes with the older Wi-Fi driver build.
 - **A complete install from this repository, from the restore image to a working phone, has not been done.** The test phone was updated piece by piece.
-- looksmgr as a built-in app in `/Applications` has not been seen on a phone.
-- The exact boot line in this release has not been booted. It leaves out the test phone's CPU undervolt and sets `stargpu_mv=950`.
-- Only one phone was used.
-- Frame times were measured at 1170 × 2406, not at the default 828 × 1702.
+- `flash.sh` accepts the S9+ since 25 December. Its own tests pass with a pretend phone, but it has not written to a real S9+. The test phone was written with other tools.
+- The Homebrew list in `INSTALL.md` was put together from the scripts' requirements, not tried on a new Mac.
+- `boot.img` from Samsung's stock firmware, or `recovery.img`, as the boot image template.
+- looksmgr as a built-in app in `/Applications`.
+- Bluetooth pairing and audio.
+- Long daily use of the clean-built kernel.

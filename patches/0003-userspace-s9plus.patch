@@ -1487,13 +1487,13 @@ index 00000000..bcac9291
 +lowmem=1 mfc=5 sbgl=0 sbmtl=1 ui31=1 sweetfb_lh=1702 wifi_pcie=6 brcmfmac=8 sbshot=0 sta_rejoin=3 sweetwdog=60 stargpu_mv=950 cam_s9=7 cam_s9_rear=1 cam_s9_tele=1 ufsroot=USERDATA sweetsurfdim=16777216 sweetfb_align=1 backlight=1 fb_pacing=1 pd_off=0 mif_dark=0 amp=3 ufsmulti=1 ufswait=1 bank2_mb=4056 sweetpanic=1
 diff --git a/tools/ios27/fullroot/steps.d/99-zs9plus.sh b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
 new file mode 100755
-index 00000000..19b6d6e3
+index 00000000..ea2edd59
 --- /dev/null
 +++ b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,67 @@
 +#!/bin/bash
 +# 99-zs9plus.sh ROOT [undo] : what the Galaxy S9+ port adds to the root: its libraries, looksmgr (resolution, Liquid Glass, transparency,
-+# motion) as a built-in application, four channels for the microphone, and the shared cache's small changes. Runs last.
++# motion) as a built-in application, four channels for the microphone, Bluetooth that can be switched off, and the shared cache's small changes. Runs last.
 +#   ENABLE_S9PLUS=0  off.   S9PLUS_SCREEN="828 1702" (default) or "1170 2406": the resolution of the first start.
 +# The kernel of this repository names /usr/lib/s9sb.dylib and /usr/lib/kb.dylib by itself: a root without them does not reach the Home
 +# screen with it. So a failure here always stops the build.
@@ -1504,7 +1504,7 @@ index 00000000..19b6d6e3
 +S9=$FEATURE_SK/tools/ios27/s9plus
 +SIZE=${S9PLUS_SCREEN:-828 1702}
 +LIBS="o o27 v mfc27 enc s9sb kb"
-+VA=Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio; VAO=$((0x1f56e8))
++VA=Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio
 +
 +own() { [[ $EUID != 0 ]] || chown -R "$1" "$2"; }
 +cache_dir() {
@@ -1514,12 +1514,20 @@ index 00000000..19b6d6e3
 +	done
 +	feature_die "no shared cache on the root"
 +}
-+va_word() { # FROM TO : one instruction of VirtualAudio, the most input channels it takes (2 or 4)
-+	local now; now=$(od -An -tx1 -j $VAO -N 4 "$R/$VA" | tr -d ' \n')
-+	[[ $now == "$2" ]] && return
-+	[[ $now == "$1" ]] || feature_die "VirtualAudio+0x1f56e8 holds $now, not $1: another build of iOS?"
-+	printf "$(sed 's/../\\x&/g' <<<"$2")" | dd of="$R/$VA" bs=1 seek=$VAO conv=notrunc 2>/dev/null
++words() { # FILE OFFSET FROM TO : the bytes at OFFSET, checked first (hexadecimal, FROM and TO of one length)
++	local f=$R/$1 now; now=$(od -An -v -tx1 -j "$2" -N $((${#3} / 2)) "$f" | tr -d ' \n')
++	[[ $now == "$4" ]] && return
++	[[ $now == "$3" ]] || feature_die "$1+$2 holds $now, not $3: another build of iOS?"
++	printf "$(sed 's/../\\x&/g' <<<"$4")" | dd of="$f" bs=1 seek="$2" conv=notrunc 2>/dev/null
 +}
++# VirtualAudio: the most input channels it takes, 2 (as Apple has it) or 4
++VAW="$((0x1f56e8)) 48008052 88008052"
++# bluetoothd, switching Bluetooth off: the serial transport has no function to close it. The first change returns instead of jumping to
++# address 0, the second goes on where bluetoothd would end itself because the transport did not power off
++BT=usr/sbin/bluetoothd
++BT1="$((0x30c54c)) 3f01007124194b7a41000054c0035fd6003140f900001fd6 3f01007124194b7a80050054003140f9000500b400001fd6"
++BT2="$((0x635754)) 40020035 1f2003d5"
++swapped() { echo "$1 $3 $2"; }
 +feature_inputs() { feature_have_sdk || feature_die "no Xcode with the iPhoneOS SDK: set DEVELOPER_DIR"; }
 +
 +feature_apply() {
@@ -1536,14 +1544,14 @@ index 00000000..19b6d6e3
 +	install -d -m 0755 "$R/private/var/db"
 +	echo "$SIZE" > "$R/private/var/db/hakios-screen"; chmod 0644 "$R/private/var/db/hakios-screen"
 +	own 501:501 "$R/private/var/db/hakios-screen"  # looksmgr runs as mobile and writes this file
-+	va_word 48008052 88008052
++	words $VA $VAW; words $BT $BT1; words $BT $BT2
 +	python3 "$S9/cache-patches.py" "$c"
 +	feature_say "done: screen $SIZE, looksmgr in /Applications"
 +}
 +feature_undo() {
 +	local l
 +	python3 "$S9/cache-patches.py" "$(cache_dir)" --undo
-+	va_word 88008052 48008052
++	words $VA $(swapped $VAW); words $BT $(swapped $BT1); words $BT $(swapped $BT2)
 +	feature_uninject /usr/lib/v.dylib; feature_uninject /usr/lib/o.dylib
 +	for l in $LIBS; do rm -f "$R/usr/lib/$l.dylib"; done
 +	rm -rf "$R/Applications/looksmgr.app" "$R/private/var/db/hakios-screen"
@@ -1704,6 +1712,27 @@ index 28227206..0558fac4 100644
  - (id<MTLSharedEvent>)newSharedEvent {
   NmbEvent *handle=nmb_event_new(gDevice,true);if(!handle)return nil;
   NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
+diff --git a/tools/ios27/s9/flash.sh b/tools/ios27/s9/flash.sh
+index 439d7115..de21c10a 100755
+--- a/tools/ios27/s9/flash.sh
++++ b/tools/ios27/s9/flash.sh
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+ # SPDX-License-Identifier: MIT-0
+-# flash.sh : write what you built to a Galaxy S9 (SM-G960F) that is in TWRP, over adb. The phone's serial is REQUIRED and is given
++# flash.sh : write what you built to a Galaxy S9 (SM-G960F) or S9+ (SM-G965F) that is in TWRP, over adb. The phone's serial is REQUIRED and is given
+ # to every adb call, so another phone on the same Mac is never touched. Only two partitions are ever written: BOOT (the image
+ # make-boot-image.sh made) and USERDATA (the root image; THIS ERASES EVERYTHING ANDROID KEPT IN /data). RECOVERY (TWRP), EFS and the
+ # boot loader are never written: TWRP stays your way back. Each write goes to the device fullroot/s9guard.py resolves from the
+@@ -32,7 +32,7 @@ pin=$(mktemp "${TMPDIR:-/tmp}/adbpin.XXXXXX"); trap 'rm -f "$pin"' EXIT
+ printf '#!/bin/sh\ncase "$1" in kill-server|start-server) exit 0;; esac\nexec "%s" -s "%s" "$@"\n' "$(command -v "$ADB")" "$SERIAL" > "$pin"; chmod +x "$pin"
+ [ "$("${A[@]}" get-state 2>/dev/null)" = recovery ] || die "$SERIAL is not in recovery (TWRP): boot it with Volume Up + Bixby + Power"
+ model=$("${A[@]}" shell getprop ro.product.device | tr -d '\r')
+-case "$model" in starlte*) ;; *) die "this is '$model', not a Galaxy S9 (starlte): refusing" ;; esac
++case "$model" in starlte*|star2lte*) ;; *) die "this is '$model', not a Galaxy S9 or S9+ (starlte, star2lte): refusing" ;; esac
+ part() { "${A[@]}" shell "readlink -f /dev/block/by-name/$1" | tr -d '\r'; }
+ size() { "${A[@]}" shell "blockdev --getsize64 /dev/block/by-name/$1" | tr -d '\r'; }
+ pull() { # pull PARTITION OUT : copy a partition to the Mac and compare SHA-256
 diff --git a/tools/ios27/s9plus/build.sh b/tools/ios27/s9plus/build.sh
 new file mode 100755
 index 00000000..9ceca29e
