@@ -1692,16 +1692,18 @@ index 00000000..ea2edd59
 +}
 +feature_main "$@"
 diff --git a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
-index 28227206..68fc7c07 100644
+index 28227206..24892a26 100644
 --- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
 +++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,7 @@
++#import <QuartzCore/CAMetalLayer.h>
++#import <objc/runtime.h>
 +#include <map>
 +#include <mutex>
  // SPDX-License-Identifier: MIT
  // Native Metal API frontend over the bridge (bridge/NativeMetalObjects.h): the metal2vulkan runtime on Turnip, on the Adreno 740 through
  // NativeAdreno. Same shape as the offline frontend: the device is a dynamically allocated subclass of the target's own _MTLDevice that
-@@ -38,7 +40,20 @@
+@@ -38,7 +42,20 @@
  #include "CompileQueue.h"
  #include "SurfaceSweep.h"   // SWEET_MTL2_SURFACE_SWEEP: the import cache lets go of surfaces nothing else holds
  #import "KernelLibraries.h"   // source and stitched libraries, function reflection: installed only in the processes SWEET_MTL2_KERNEL_LIBS lists
@@ -1722,7 +1724,7 @@ index 28227206..68fc7c07 100644
  #include <sys/sysctl.h>
  
  extern "C" void sys_dcache_flush(void *start, size_t length);
-@@ -210,6 +225,8 @@ @interface NBTexture : NBObject
+@@ -210,6 +227,8 @@ @interface NBTexture : NBObject
  @property(nonatomic,strong) NBTexture *turnedTarget;
  @property(nonatomic) NSUInteger turn;
  @property(nonatomic) IOSurfaceRef turnedSurface;
@@ -1731,7 +1733,7 @@ index 28227206..68fc7c07 100644
  // Metal's swizzle (MTLTextureSwizzleChannels as four bytes, red's lowest), 0 for the identity: what -swizzle reports
  @property(nonatomic) uint32_t swizzleWord;
  @end
-@@ -692,6 +709,7 @@ @implementation NBBuffer (Textures)
+@@ -692,6 +711,7 @@ @implementation NBBuffer (Textures)
  @interface NBLibrary : NBObject {
   @public
   uint8_t _libraryHash[CC_SHA256_DIGEST_LENGTH];
@@ -1739,7 +1741,7 @@ index 28227206..68fc7c07 100644
  }
  @property(nonatomic) NmbLibrary *handle;
  - (void)computeLibraryHash:(const void *)bytes length:(size_t)length;
-@@ -790,11 +808,36 @@ static uint64_t constantBytes(uint64_t type) {
+@@ -790,11 +810,62 @@ static uint64_t constantBytes(uint64_t type) {
   }
  }
  static std::string quartzCoreCallers();
@@ -1756,6 +1758,31 @@ index 28227206..68fc7c07 100644
 +}
 +static std::mutex gNothingLock;static std::set<std::string> gNothingNames;   // the functions a stand-in was given for
 +static bool nbIsNothing(NSString *name) {if(!name)return false;std::lock_guard<std::mutex> g(gNothingLock);return gNothingNames.count(name.UTF8String);}
++static thread_local int gShowing;   // inside a present already let through
++static bool nbSamePicture(id drawable) {
++ if(gShowing || ![drawable respondsToSelector:@selector(layer)])return false;
++ static std::mutex lock;static std::map<const void *,std::pair<uint64_t,int>> seen;   // layer -> last time shown, times shown
++ const void *layer=(__bridge const void *)[(id<CAMetalDrawable>)drawable layer];const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++ std::lock_guard<std::mutex> g(lock);auto &e=seen[layer];
++ if(e.second>=10 && now-e.first<1000000000ull)return true;
++ e.first=now;if(e.second<10 && ++e.second==10)NBLOG(@"native-metal: layer %p shown once a second from now on",layer);
++ return false;
++}
++static void nbShowLess() {
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  Class c=NSClassFromString(@"CAMetalDrawable");int n=0;
++  if(Method m=c?class_getInstanceMethod(c,@selector(present)):nullptr) {
++   void (*was)(id,SEL)=(void(*)(id,SEL))method_getImplementation(m);n++;
++   method_setImplementation(m,imp_implementationWithBlock(^(id d){if(nbSamePicture(d))return;gShowing++;was(d,@selector(present));gShowing--;}));
++  }
++  for(SEL q:{@selector(presentAtTime:),@selector(presentAfterMinimumDuration:)})if(Method m=c?class_getInstanceMethod(c,q):nullptr) {
++   void (*was)(id,SEL,double)=(void(*)(id,SEL,double))method_getImplementation(m);n++;
++   method_setImplementation(m,imp_implementationWithBlock(^(id d,double t){if(nbSamePicture(d))return;gShowing++;was(d,q,t);gShowing--;}));
++  }
++  NBLOG(@"native-metal: %d ways to show a drawable watched",n);
++ });
++}
 +static NmbFunction *nbNothing(NSString *name) {
 + const char *n=name.UTF8String,*why=nmb_last_error();
 + if(!n || !why || !strstr(why,"argument buffer"))return nullptr;
@@ -1765,6 +1792,7 @@ index 28227206..68fc7c07 100644
 + NmbLibrary *library=nbNothingLibrary();
 + NmbFunction *f=library?nmb_function_new(library,vertex?"nb_nothing_vs":"nb_nothing_fs"):nullptr;
 + if(f){std::lock_guard<std::mutex> g(gNothingLock);gNothingNames.insert(n);gNbIsNothing=nbIsNothing;}
++ if(f)nbShowLess();
 + static std::atomic<int> said;if(said++<8)NBLOG(@"native-metal: function %@ needs an argument buffer: %s",name,f?"one that draws nothing stands in":lastError().UTF8String);
 + return f;
 +}
@@ -1777,7 +1805,7 @@ index 28227206..68fc7c07 100644
   } else {
    const uintptr_t tag=(uintptr_t)self;
    CC_SHA256(&tag,(CC_LONG)sizeof tag,_libraryHash);
-@@ -839,7 +882,7 @@ - (NSData *)bitCodeWithHash:(const void *)hash {(void)hash;return nil;}
+@@ -839,7 +910,7 @@ - (NSData *)bitCodeWithHash:(const void *)hash {(void)hash;return nil;}
   const char *sname=specializedName.length?specializedName.UTF8String:nullptr;
   const uint64_t functionBegan=nowUs();
   NmbFunction *handle=nmb_function_new_with_descriptor(_handle,name.UTF8String,sname,(uint64_t)options,constants.data(),(uint32_t)constants.size(),values!=nil);
@@ -1786,7 +1814,7 @@ index 28227206..68fc7c07 100644
   (void)indexed;(void)named;(void)snapshot;
   // One S line per specialization (int-155: every QuartzCore pipeline was made on its draw, and a refused generic function would leave its
   // generic pipeline unmade without a word): the function, its constants, the time, the refusal and QuartzCore's callers.
-@@ -851,6 +894,7 @@ - (NSData *)bitCodeWithHash:(const void *)hash {(void)hash;return nil;}
+@@ -851,6 +922,7 @@ - (NSData *)bitCodeWithHash:(const void *)hash {(void)hash;return nil;}
    journal(head+desc+" k="+text+(handle?std::string():" err="+std::string(lastError().UTF8String?:"?"))+" | "+quartzCoreCallers());
   }
   if(!handle){
@@ -1794,7 +1822,7 @@ index 28227206..68fc7c07 100644
    if(values || sname || options)noteProblem([NSString stringWithFormat:@"specialized function %@: %@",name,lastError()]);
    if(error)*error=nbError([NSString stringWithFormat:@"function %@: %@",name,lastError()]);return nil;
   }
-@@ -915,11 +959,29 @@ - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d destinationArchive:
+@@ -915,11 +987,29 @@ - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d destinationArchive:
   return names;
  }
  - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
@@ -1825,7 +1853,7 @@ index 28227206..68fc7c07 100644
   return (id<MTLFunction>)function;
  }
  - (id<MTLFunction>)nb_newFunctionWithZeroConstants:(NSString *)name {
-@@ -1092,6 +1154,23 @@ - (void)refuse:(NSString *)what;
+@@ -1092,6 +1182,23 @@ - (void)refuse:(NSString *)what;
  - (void)noteTurned:(NBTexture *)texture;
  @end
  static void sweetEncodeTurns(NBCommandBuffer *commandBuffer);
@@ -1849,7 +1877,7 @@ index 28227206..68fc7c07 100644
  @interface NBEncoder : NBObject
  @property(nonatomic) NmbEncoder *handle;
  @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
-@@ -1188,6 +1267,7 @@ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)
+@@ -1188,6 +1295,7 @@ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)
   if(_refused)return;
   if(_passLog && stage!=1)passLogTex(_passLog,(unsigned)index,texture);
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
@@ -1857,7 +1885,7 @@ index 28227206..68fc7c07 100644
   if(texture)[_commandBuffer.resourceOwners addObject:texture];
   sweetDrawNoteTexture(self,stage,index,texture);
   if(texture && [(NBTexture *)texture surface]) {
-@@ -1665,23 +1745,43 @@ - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level
+@@ -1665,23 +1773,43 @@ - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level
   gTurnPipelines[key]=state;
   return state;
  }
@@ -1914,7 +1942,7 @@ index 28227206..68fc7c07 100644
   }
   [commandBuffer.turned removeAllObjects];      // (the pass above reads the picture: it is not a new write of it)
  }
-@@ -1710,6 +1810,7 @@ - (void)noteTurned:(NBTexture *)texture {
+@@ -1710,6 +1838,7 @@ - (void)noteTurned:(NBTexture *)texture {
    if(!root.turnedTarget)continue;
    if(!_turned)_turned=[NSMutableSet set];
    [_turned addObject:root];
@@ -1922,7 +1950,7 @@ index 28227206..68fc7c07 100644
    return;
   }
  }
-@@ -1743,6 +1844,12 @@ - (NSMutableDictionary *)userDictionary {@synchronized(self){if(!_userDict)_user
+@@ -1743,6 +1872,12 @@ - (NSMutableDictionary *)userDictionary {@synchronized(self){if(!_userDict)_user
  // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
  - (CFTimeInterval)kernelStartTime {return 0;}
  - (CFTimeInterval)kernelEndTime {return 0;}
@@ -1935,7 +1963,7 @@ index 28227206..68fc7c07 100644
  - (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
  - (CFTimeInterval)GPUStartTime {return nmb_command_buffer_gpu_time(_handle,false);}
  - (CFTimeInterval)GPUEndTime {return nmb_command_buffer_gpu_time(_handle,true);}
-@@ -1758,6 +1865,7 @@ - (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)
+@@ -1758,6 +1893,7 @@ - (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)
   return encoder;
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
@@ -1943,7 +1971,7 @@ index 28227206..68fc7c07 100644
   return [self encoder:[NBComputeEncoder new] handle:self.committed?nullptr:nmb_compute_encoder_new(_handle) what:@"computeCommandEncoder"];
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
-@@ -1782,6 +1890,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(d
+@@ -1782,6 +1918,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(d
  - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:d];nbAppPresentTiming();}];}
  - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
   NmbRenderPassDescriptor pass={};
@@ -1951,7 +1979,7 @@ index 28227206..68fc7c07 100644
   unsigned extendedRangeColors=0;
   {
    id<MTLTexture> first=d.colorAttachments[0].texture;
-@@ -2173,11 +2282,12 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,BuiltRenderDescripto
+@@ -2173,11 +2310,12 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,BuiltRenderDescripto
   if(!b->vertexLinked.populate(d.vertexLinkedFunctions,p->vertex_linked,error) ||
      !b->fragmentLinked.populate(d.fragmentLinkedFunctions,p->fragment_linked,error))return false;
   p->vertex=[(NBFunction *)d.vertexFunction handle];p->fragment=d.fragmentFunction?[(NBFunction *)d.fragmentFunction handle]:nullptr;
@@ -1965,7 +1993,7 @@ index 28227206..68fc7c07 100644
        (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
   }
   p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=msaa2_samples(d.rasterSampleCount,gMsaa2);
-@@ -2678,6 +2788,14 @@ - (void)doesNotRecognizeSelector:(SEL)selector {
+@@ -2678,6 +2816,14 @@ - (void)doesNotRecognizeSelector:(SEL)selector {
   NmbEvent *handle=nmb_event_new(gDevice,false);if(!handle)return nil;
   NBEvent *event=[NBEvent new];event.handle=handle;return (id<MTLEvent>)event;
  }
@@ -1980,7 +2008,7 @@ index 28227206..68fc7c07 100644
  - (id<MTLSharedEvent>)newSharedEvent {
   NmbEvent *handle=nmb_event_new(gDevice,true);if(!handle)return nil;
   NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
-@@ -2997,6 +3115,7 @@ static bool neverWritable(const void *pointer,size_t length) {
+@@ -2997,6 +3143,7 @@ static bool neverWritable(const void *pointer,size_t length) {
   journalComputePipeline(fn,pipelineBegan,handle?nullptr:why.c_str());
   if(!handle){NBLOG_PIPELINE(@"native-metal: compute pipeline (%@) refused: %s",[fn name],why.c_str());return nbFailed(error,@"compute pipeline",why);}
   NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.passName=[(NBFunction *)function name];gPipelines++;if(error)*error=nil;
@@ -1988,7 +2016,7 @@ index 28227206..68fc7c07 100644
   return (id<MTLComputePipelineState>)state;
  }
  - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
-@@ -3024,7 +3143,8 @@ static bool neverWritable(const void *pointer,size_t length) {
+@@ -3024,7 +3171,8 @@ static bool neverWritable(const void *pointer,size_t length) {
   journalComputePipeline([(id)fn isKindOfClass:[NBFunction class]]?fn:nil,pipelineBegan,handle?nullptr:why.c_str());
   if(!handle){NBLOG_PIPELINE(@"native-metal: compute pipeline (%@) refused: %s",[fn name],why.c_str());return nbFailed(error,@"compute pipeline",why);}
   NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.passName=d.computeFunction.name?:d.label;gPipelines++;
@@ -1998,7 +2026,7 @@ index 28227206..68fc7c07 100644
  }
  - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(void (^)(id<MTLComputePipelineState>,NSError *))completionHandler {
   auto box=std::make_shared<AsyncPipelineResult>();
-@@ -3114,7 +3234,8 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d op
+@@ -3114,7 +3262,8 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d op
  - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                                                          reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
   id<MTLRenderPipelineState> state=(id<MTLRenderPipelineState>)sweetRenderPipeline(d,options,0,error);

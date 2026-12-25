@@ -29,18 +29,24 @@ Average time per frame during fast scrolling on 25 December 2026, in millisecond
 
 | Screen | 828 × 1702 (default) | 1170 × 2406 (earlier build) |
 | --- | --- | --- |
+| Notes | 16.7 | 20.1 |
 | Calendar | 16.7 | 16.7 |
-| App Library | 16.6 | 17.0 |
-| Maps | 17.1 | 21.7 |
-| Safari | 18.2 | 17.6 |
-| Photos | 18.6 | 18.9 |
-| Home | 18.8 | 18.3 |
-| Settings | 19.3 | 16.8 |
-| Notes | 20.1 | 20.1 |
-| App Store | 21.8 | 20–21 |
-| Weather | 31.4 | not measured properly |
+| Messages | 16.9 | not measured |
+| Home | 17.1 | 18.3 |
+| App Library | 17.1 | 17.0 |
+| Settings | 17.3 | 16.8 |
+| Maps | 17.3 | 21.7 |
+| Safari | 18.3 | 17.6 |
+| Photos | 19.2 | 18.9 |
+| App Store | 24.4 | 20–21 |
+| Weather | about 30 | not measured properly |
 
-The first column is one run, after an eight-minute stress test on the current build. Most frames arrive on time, but most screens also have short pauses that you can notice, such as 50 to 67 ms when Settings starts to scroll. Messages stutters heavily just after it opens. When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
+The first column comes from one or two runs on the current build. It leaves out frames drawn before the finger touches the screen, which the second column may still include, so compare the two with care.
+
+- Safari stops for about 0.1 s when a scroll begins and its toolbar folds.
+- Photos has a few pauses of 70 to 100 ms.
+- App Store and Weather are limited by the CPU speed.
+- When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
 
 ## looksmgr
 

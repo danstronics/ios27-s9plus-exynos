@@ -28,3 +28,4 @@
 
 - The Metal driver changes (safe reference counts, remembered refusals, reused functions) and the widget patch ran on the phone: eight rounds of opening apps, scrolling, Control Centre and widgets, with no crash and no restarted process.
 - That phone used the author's own build of these changes. From this repository, the patches were checked to apply to a clean tree and the frontend to compile, but the graphics driver was not rebuilt and installed.
+- Weather's invisible animated sky is now shown once a second instead of 30 times. With Weather open and still, the CPU load of the whole phone fell from 118% to 3% of one core. Scrolling in Weather did not get faster. This change was measured on the phone, but it has not been through the long test above.
