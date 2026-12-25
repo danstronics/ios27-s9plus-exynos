@@ -27,19 +27,20 @@ Tested on one phone, with builds up to 25 December 2026.
 
 Average time per frame during fast scrolling on 25 December 2026, in milliseconds. 60 FPS needs 16.7 ms.
 
-| Screen | 828 × 1702 (default), two runs | 1170 × 2406 |
+| Screen | 828 × 1702 (default) | 1170 × 2406 (earlier build) |
 | --- | --- | --- |
-| Calendar | 16.7, 16.7 | 16.7 |
-| App Library | 16.6, 17.7 | 17.0 |
-| Home | 18.4, 17.1 | 18.3 |
-| Safari | 18.1, 18.6 | 17.6 |
-| Settings | 18.6, 18.7 | 16.8 |
-| Maps | 19.4, 18.9 | 21.7 |
-| Photos | 19.0, 19.6 | 18.9 |
-| Notes | 20.3, 19.1 | 20.1 |
-| App Store | 21.8, 28.9 | 20–21 |
+| Calendar | 16.7 | 16.7 |
+| App Library | 16.6 | 17.0 |
+| Maps | 17.1 | 21.7 |
+| Safari | 18.2 | 17.6 |
+| Photos | 18.6 | 18.9 |
+| Home | 18.8 | 18.3 |
+| Settings | 19.3 | 16.8 |
+| Notes | 20.1 | 20.1 |
+| App Store | 21.8 | 20–21 |
+| Weather | 31.4 | not measured properly |
 
-Most frames arrive on time. Every screen except Calendar also had some pauses of 50 ms or more, which you can notice. The lower resolution clearly helped only in Maps, so elsewhere the limit is probably the CPU. The first 828 × 1702 run used a kernel built only from this repository. The second was started two minutes after a restart. When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
+The first column is one run, after an eight-minute stress test on the current build. Most frames arrive on time, but most screens also have short pauses that you can notice, such as 50 to 67 ms when Settings starts to scroll. Messages stutters heavily just after it opens. When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
 
 ## looksmgr
 
@@ -56,8 +57,9 @@ An app on the Home screen with:
 - Double tap to wake does not use the proximity sensor, so the screen can turn on in a pocket.
 - Rotation and landscape need more testing.
 - Hardware video encoding has not been tried in a video call or a screen recording.
-- Apps that use Metal argument buffers lose some effects. Weather has no particles.
-- `backboardd`, the iOS display server, crashed twice on 24 December for an unknown reason.
+- Apps that use Metal argument buffers lose some effects. Weather has no animated sky or particles.
+- `backboardd`, the iOS display server, crashed three times on 24 and 25 December. A driver bug that explains the last crash is fixed. It may not explain the first two.
+- VoiceOver does not read the text inside widgets. Building those descriptions kept the Stocks widget at full CPU load after every start, so a system patch skips them.
 
 ## Install
 

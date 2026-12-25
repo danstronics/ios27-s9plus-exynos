@@ -33,6 +33,139 @@ index 00000000..39be73b6
 +#define HAKIOS_ENC_FRAME        _IOWR('E', 0x31, struct hakios_enc_frame)
 +#define HAKIOS_ENC_CLOSE        _IO('E', 0x32)
 +#endif
+diff --git a/mali-metal/src/objects.c b/mali-metal/src/objects.c
+index c94ee5c4..6fbcd630 100644
+--- a/mali-metal/src/objects.c
++++ b/mali-metal/src/objects.c
+@@ -64,6 +64,9 @@ static const struct {
+ 
+ /* P10b: the driver calls a thread made while it encoded a command buffer (from mmd_command_buffer_new to its commit):
+  * kernel buffers made (a resource cache miss), memory imported, pipelines compiled -- milliseconds and counts */
++#define MO_REF(x) ((void)__atomic_add_fetch(&(x)->refs, 1, __ATOMIC_RELAXED))
++#define MO_UNREF(x) (__atomic_sub_fetch(&(x)->refs, 1, __ATOMIC_ACQ_REL)) /* what is left */
++
+ struct mo_costs {
+    double create, import, compile;
+    unsigned creates, imports, compiles;
+@@ -3087,7 +3090,7 @@ mo_xr_note(NmbEncoder *e, NmbTexture *t, bool load, bool store, bool discard)
+       return false;
+    }
+    e->xr = n;
+-   root->refs++;
++   MO_REF(root);
+    e->xr[e->nr_xr++] = (struct mmd_xr_use){root, load, store, discard};
+    return true;
+ }
+@@ -3660,7 +3663,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
+       }
+       if (format == 260 && kind == t->desc.type && (whole || (first == 0 && count == t->desc.levels &&
+                                                              slices[0] == 0 && slices[1] == 1))) {
+-         t->refs++;
++         MO_REF(t);
+          return t;
+       }
+       MMD_REFUSE("mali-metal: not supported: a view as format %llu, levels %llu+%llu of a Depth32Float_Stencil8 texture "
+@@ -3700,7 +3703,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
+          return NULL;
+       }
+       v->keep = t;
+-      t->refs++;
++      MO_REF(t);
+       return v;
+    }
+    uint32_t vbw, vbh, tbw, tbh;
+@@ -3735,7 +3738,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
+    v->of = t;
+    v->first_level = t->first_level + (unsigned)first;
+    v->refs = 1;
+-   t->refs++;
++   MO_REF(t);
+    v->desc = t->desc;
+    v->desc.format = format;
+    v->desc.levels = count;
+@@ -3815,7 +3818,7 @@ mo_texture_slice_image(NmbTexture *t, uint64_t level, uint64_t slice)
+ void
+ mmd_texture_release(NmbTexture *t)
+ {
+-   if (!t || --t->refs)
++   if (!t || MO_UNREF(t))
+       return;
+    for (unsigned l = 0; l < sizeof(t->level_view) / sizeof(t->level_view[0]); l++)
+       mm_image_destroy(t->level_view[l]);
+@@ -6568,7 +6571,7 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
+          } else if (c->store == 3 && resolve && c->resolve_level == 0 && c->resolve_texture->desc.levels == 1) {
+             NmbTexture *r = c->resolve_texture;
+             if (mt->ms_shadow != r) {
+-               r->refs++;
++               MO_REF(r);
+                if (mt->ms_shadow)
+                   mmd_texture_release(mt->ms_shadow);
+                mt->ms_shadow = r;
+@@ -8082,7 +8085,7 @@ mo_heap_round(uint64_t bytes)
+ static void
+ mo_heap_unref(struct NmbHeap *h)
+ {
+-   if (h && !--h->refs)
++   if (h && !MO_UNREF(h))
+       free(h);
+ }
+ 
+@@ -8092,7 +8095,7 @@ mo_heap_drop(struct mo_heap_ref *r)
+    if (!r->heap)
+       return;
+    if (!r->aliasable)
+-      r->heap->used -= r->bytes;
++      __atomic_sub_fetch(&r->heap->used, r->bytes, __ATOMIC_RELAXED);
+    mo_heap_unref(r->heap);
+    r->heap = NULL;
+ }
+@@ -8215,8 +8218,8 @@ mo_heap_take(NmbHeap *h, const char *call, uint64_t bytes, uint64_t offset, stru
+                 (unsigned long long)at, (unsigned long long)h->size, (unsigned long long)h->used);
+       return false;
+    }
+-   h->used += need;
+-   h->refs++;
++   __atomic_add_fetch(&h->used, need, __ATOMIC_RELAXED);
++   MO_REF(h);
+    *r = (struct mo_heap_ref){.heap = h, .offset = at, .bytes = need};
+    return true;
+ }
+@@ -8263,7 +8266,7 @@ mmd_buffer_make_aliasable(const NmbBuffer *b)
+    struct mo_heap_ref *r = (struct mo_heap_ref *)&b->heap;
+    if (r->heap && !r->aliasable) {
+       r->aliasable = true;
+-      r->heap->used -= r->bytes;
++      __atomic_sub_fetch(&r->heap->used, r->bytes, __ATOMIC_RELAXED);
+    }
+    return true;
+ }
+@@ -8286,7 +8289,7 @@ mmd_texture_make_aliasable(const NmbTexture *t)
+    struct mo_heap_ref *r = (struct mo_heap_ref *)&t->heap;
+    if (r->heap && !r->aliasable) {
+       r->aliasable = true;
+-      r->heap->used -= r->bytes;
++      __atomic_sub_fetch(&r->heap->used, r->bytes, __ATOMIC_RELAXED);
+    }
+    return true;
+ }
+@@ -8937,7 +8940,7 @@ mo_conv_pass(NmbCommandBuffer *cb, NmbTexture *held, const struct mm_conv_key *k
+       mmd_encoder_discard(e);
+       return false;
+    }
+-   held->refs++;
++   MO_REF(held);
+    *u = (struct mmd_xr_use){.t = held};
+    e->xr = u;
+    e->nr_xr = 1;
+@@ -9095,7 +9098,7 @@ mo_conv_commit(NmbCommandBuffer *cb)
+          MMD_REFUSE("mali-metal: out of memory");
+          return false;
+       }
+-      t->refs++;
++      MO_REF(t);
+       n[last->nr_xr++] = (struct mmd_xr_use){.t = t, .store = true};
+       last->xr = n;
+    }
 diff --git a/tools/ios27/camera/build.sh b/tools/ios27/camera/build.sh
 index 1d8e9a52..8309ae59 100755
 --- a/tools/ios27/camera/build.sh
@@ -1559,10 +1692,37 @@ index 00000000..ea2edd59
 +}
 +feature_main "$@"
 diff --git a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
-index 28227206..0558fac4 100644
+index 28227206..68fc7c07 100644
 --- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
 +++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
-@@ -210,6 +210,8 @@ @interface NBTexture : NBObject
+@@ -1,3 +1,5 @@
++#include <map>
++#include <mutex>
+ // SPDX-License-Identifier: MIT
+ // Native Metal API frontend over the bridge (bridge/NativeMetalObjects.h): the metal2vulkan runtime on Turnip, on the Adreno 740 through
+ // NativeAdreno. Same shape as the offline frontend: the device is a dynamically allocated subclass of the target's own _MTLDevice that
+@@ -38,7 +40,20 @@
+ #include "CompileQueue.h"
+ #include "SurfaceSweep.h"   // SWEET_MTL2_SURFACE_SWEEP: the import cache lets go of surfaces nothing else holds
+ #import "KernelLibraries.h"   // source and stitched libraries, function reflection: installed only in the processes SWEET_MTL2_KERNEL_LIBS lists
++extern "C" void sm2_logs(const char *);
+ #include "RenderReflection.h"
++@interface NBComputeInfo : NSObject
++@property(copy) NSArray *bindings;
++@end
++@implementation NBComputeInfo
++- (NSArray *)arguments {return self.bindings;}
++@end
++static MTLComputePipelineReflection *NBComputeReflection(id function,MTLPipelineOption options,id state) {
++ if(!state || !(options & (MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo)))return nil;
++ NSArray *b=NBStageResources(function);
++ if(!b){static std::atomic<int> n;if(n++<20)sm2_logs([NSString stringWithFormat:@"native-metal: no reflection for kernel %@",[function name]].UTF8String);return nil;}
++ NBComputeInfo *i=[NBComputeInfo new];i.bindings=b;return (MTLComputePipelineReflection *)(id)i;
++}
+ #include <sys/sysctl.h>
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+@@ -210,6 +225,8 @@ @interface NBTexture : NBObject
  @property(nonatomic,strong) NBTexture *turnedTarget;
  @property(nonatomic) NSUInteger turn;
  @property(nonatomic) IOSurfaceRef turnedSurface;
@@ -1571,7 +1731,101 @@ index 28227206..0558fac4 100644
  // Metal's swizzle (MTLTextureSwizzleChannels as four bytes, red's lowest), 0 for the identity: what -swizzle reports
  @property(nonatomic) uint32_t swizzleWord;
  @end
-@@ -1092,6 +1094,23 @@ - (void)refuse:(NSString *)what;
+@@ -692,6 +709,7 @@ @implementation NBBuffer (Textures)
+ @interface NBLibrary : NBObject {
+  @public
+  uint8_t _libraryHash[CC_SHA256_DIGEST_LENGTH];
++ bool _libraryHashed;   // from the library's own bytes, not from its address
+ }
+ @property(nonatomic) NmbLibrary *handle;
+ - (void)computeLibraryHash:(const void *)bytes length:(size_t)length;
+@@ -790,11 +808,36 @@ static uint64_t constantBytes(uint64_t type) {
+  }
+ }
+ static std::string quartzCoreCallers();
++#include "Nothing.inc"          // nb_nothing_metallib[]: nothing.metal
++static NmbLibrary *nbNothingLibrary() {
++ static NmbLibrary *library;static dispatch_once_t once;
++ dispatch_once(&once,^{library=nmb_library_new(gDevice,nb_nothing_metallib,sizeof nb_nothing_metallib,false);});
++ return library;
++}
++static NmbFunction *nbEmptyFragment() {
++ static NmbFunction *f;static dispatch_once_t once;
++ dispatch_once(&once,^{if(NmbLibrary *l=nbNothingLibrary())f=nmb_function_new(l,"nb_empty_fs");});
++ return f;
++}
++static std::mutex gNothingLock;static std::set<std::string> gNothingNames;   // the functions a stand-in was given for
++static bool nbIsNothing(NSString *name) {if(!name)return false;std::lock_guard<std::mutex> g(gNothingLock);return gNothingNames.count(name.UTF8String);}
++static NmbFunction *nbNothing(NSString *name) {
++ const char *n=name.UTF8String,*why=nmb_last_error();
++ if(!n || !why || !strstr(why,"argument buffer"))return nullptr;
++ if(strncmp(n,"vfx_",4) && strncmp(n,"particle_",9) && strncmp(n,"custom_mesh_",12))return nullptr;
++ const bool vertex=strstr(n,"vert")!=nullptr,fragment=strstr(n,"frag")!=nullptr;
++ if(vertex==fragment)return nullptr;
++ NmbLibrary *library=nbNothingLibrary();
++ NmbFunction *f=library?nmb_function_new(library,vertex?"nb_nothing_vs":"nb_nothing_fs"):nullptr;
++ if(f){std::lock_guard<std::mutex> g(gNothingLock);gNothingNames.insert(n);gNbIsNothing=nbIsNothing;}
++ static std::atomic<int> said;if(said++<8)NBLOG(@"native-metal: function %@ needs an argument buffer: %s",name,f?"one that draws nothing stands in":lastError().UTF8String);
++ return f;
++}
+ @implementation NBLibrary
+ - (void)dealloc {nmb_library_release(_handle);}
+ - (void)computeLibraryHash:(const void *)bytes length:(size_t)length {
+  if(bytes && length) {
+-  CC_SHA256(bytes,(CC_LONG)(length>0x40000000u?0x40000000u:length),_libraryHash);
++  CC_SHA256(bytes,(CC_LONG)(length>0x40000000u?0x40000000u:length),_libraryHash);_libraryHashed=true;
+  } else {
+   const uintptr_t tag=(uintptr_t)self;
+   CC_SHA256(&tag,(CC_LONG)sizeof tag,_libraryHash);
+@@ -839,7 +882,7 @@ - (NSData *)bitCodeWithHash:(const void *)hash {(void)hash;return nil;}
+  const char *sname=specializedName.length?specializedName.UTF8String:nullptr;
+  const uint64_t functionBegan=nowUs();
+  NmbFunction *handle=nmb_function_new_with_descriptor(_handle,name.UTF8String,sname,(uint64_t)options,constants.data(),(uint32_t)constants.size(),values!=nil);
+- gTimeFunction.add(functionBegan);
++ gTimeFunction.add(functionBegan);if(!handle)handle=nbNothing(name);
+  (void)indexed;(void)named;(void)snapshot;
+  // One S line per specialization (int-155: every QuartzCore pipeline was made on its draw, and a refused generic function would leave its
+  // generic pipeline unmade without a word): the function, its constants, the time, the refusal and QuartzCore's callers.
+@@ -851,6 +894,7 @@ - (NSData *)bitCodeWithHash:(const void *)hash {(void)hash;return nil;}
+   journal(head+desc+" k="+text+(handle?std::string():" err="+std::string(lastError().UTF8String?:"?"))+" | "+quartzCoreCallers());
+  }
+  if(!handle){
++  {static std::atomic<int> n;if(n++<40)sm2_logs([NSString stringWithFormat:@"native-metal: specialised function %@ refused: %@",name,lastError()].UTF8String);}
+   if(values || sname || options)noteProblem([NSString stringWithFormat:@"specialized function %@: %@",name,lastError()]);
+   if(error)*error=nbError([NSString stringWithFormat:@"function %@: %@",name,lastError()]);return nil;
+  }
+@@ -915,11 +959,29 @@ - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d destinationArchive:
+  return names;
+ }
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
++ static std::mutex askedLock;static std::map<std::string,int> &asked=*new std::map<std::string,int>;   // -1: refused, else how many times it was made
++ static std::map<std::string,NBFunction *> &kept=*new std::map<std::string,NBFunction *>;
++ std::string key;bool keep=false;
++ if(name && _libraryHashed) {
++  key.assign((const char *)_libraryHash,sizeof _libraryHash);key+=name.UTF8String;
++  std::lock_guard<std::mutex> g(askedLock);auto it=asked.find(key);
++  if(it!=asked.end() && it->second<0)return nil;
++  if(it!=asked.end() && it->second>=2) {
++   auto k=kept.find(key);if(k!=kept.end())return (id<MTLFunction>)k->second;
++   keep=true;
++  }
++ }
+  const uint64_t functionBegan=nowUs();
+- NmbFunction *handle=name?nmb_function_new(_handle,name.UTF8String):nullptr;gTimeFunction.add(functionBegan);
++ NmbFunction *handle=name?nmb_function_new(_handle,name.UTF8String):nullptr;gTimeFunction.add(functionBegan);if(!handle && name)handle=nbNothing(name);
++ if(!key.empty()) {
++  int n;
++  {std::lock_guard<std::mutex> g(askedLock);if(asked.size()>4096){asked.clear();kept.clear();}int &v=asked[key];v=handle?v+1:-1;n=v;}
++  if(n<0)NBLOG(@"native-metal: function %@ refused (%llu ms, remembered): %@",name,(unsigned long long)((nowUs()-functionBegan)/1000),lastError());
++ }
+  if(!handle)return nil;
+  NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+  [function computeBitCodeHashWithLibrary:_libraryHash originalName:name.UTF8String specializedName:nullptr constants:nullptr count:0];
++ if(keep){std::lock_guard<std::mutex> g(askedLock);kept[key]=function;}
+  return (id<MTLFunction>)function;
+ }
+ - (id<MTLFunction>)nb_newFunctionWithZeroConstants:(NSString *)name {
+@@ -1092,6 +1154,23 @@ - (void)refuse:(NSString *)what;
  - (void)noteTurned:(NBTexture *)texture;
  @end
  static void sweetEncodeTurns(NBCommandBuffer *commandBuffer);
@@ -1595,7 +1849,7 @@ index 28227206..0558fac4 100644
  @interface NBEncoder : NBObject
  @property(nonatomic) NmbEncoder *handle;
  @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
-@@ -1188,6 +1207,7 @@ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)
+@@ -1188,6 +1267,7 @@ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)
   if(_refused)return;
   if(_passLog && stage!=1)passLogTex(_passLog,(unsigned)index,texture);
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
@@ -1603,7 +1857,7 @@ index 28227206..0558fac4 100644
   if(texture)[_commandBuffer.resourceOwners addObject:texture];
   sweetDrawNoteTexture(self,stage,index,texture);
   if(texture && [(NBTexture *)texture surface]) {
-@@ -1665,23 +1685,43 @@ - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level
+@@ -1665,23 +1745,43 @@ - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level
   gTurnPipelines[key]=state;
   return state;
  }
@@ -1660,7 +1914,7 @@ index 28227206..0558fac4 100644
   }
   [commandBuffer.turned removeAllObjects];      // (the pass above reads the picture: it is not a new write of it)
  }
-@@ -1710,6 +1750,7 @@ - (void)noteTurned:(NBTexture *)texture {
+@@ -1710,6 +1810,7 @@ - (void)noteTurned:(NBTexture *)texture {
    if(!root.turnedTarget)continue;
    if(!_turned)_turned=[NSMutableSet set];
    [_turned addObject:root];
@@ -1668,7 +1922,7 @@ index 28227206..0558fac4 100644
    return;
   }
  }
-@@ -1743,6 +1784,12 @@ - (NSMutableDictionary *)userDictionary {@synchronized(self){if(!_userDict)_user
+@@ -1743,6 +1844,12 @@ - (NSMutableDictionary *)userDictionary {@synchronized(self){if(!_userDict)_user
  // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
  - (CFTimeInterval)kernelStartTime {return 0;}
  - (CFTimeInterval)kernelEndTime {return 0;}
@@ -1681,7 +1935,7 @@ index 28227206..0558fac4 100644
  - (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
  - (CFTimeInterval)GPUStartTime {return nmb_command_buffer_gpu_time(_handle,false);}
  - (CFTimeInterval)GPUEndTime {return nmb_command_buffer_gpu_time(_handle,true);}
-@@ -1758,6 +1805,7 @@ - (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)
+@@ -1758,6 +1865,7 @@ - (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)
   return encoder;
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
@@ -1689,7 +1943,7 @@ index 28227206..0558fac4 100644
   return [self encoder:[NBComputeEncoder new] handle:self.committed?nullptr:nmb_compute_encoder_new(_handle) what:@"computeCommandEncoder"];
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
-@@ -1782,6 +1830,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(d
+@@ -1782,6 +1890,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(d
  - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:d];nbAppPresentTiming();}];}
  - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
   NmbRenderPassDescriptor pass={};
@@ -1697,7 +1951,21 @@ index 28227206..0558fac4 100644
   unsigned extendedRangeColors=0;
   {
    id<MTLTexture> first=d.colorAttachments[0].texture;
-@@ -2678,6 +2727,14 @@ - (void)doesNotRecognizeSelector:(SEL)selector {
+@@ -2173,11 +2282,12 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,BuiltRenderDescripto
+  if(!b->vertexLinked.populate(d.vertexLinkedFunctions,p->vertex_linked,error) ||
+     !b->fragmentLinked.populate(d.fragmentLinkedFunctions,p->fragment_linked,error))return false;
+  p->vertex=[(NBFunction *)d.vertexFunction handle];p->fragment=d.fragmentFunction?[(NBFunction *)d.fragmentFunction handle]:nullptr;
++ const bool noFragment=!p->fragment;if(noFragment)p->fragment=nbEmptyFragment();
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
+   const MTLPixelFormat f=((keep>>i)&1)?a.pixelFormat:dexr(a.pixelFormat);
+   if(held && f!=a.pixelFormat)*held|=1u<<i;
+-  p->colors[i]={(uint64_t)f,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
++  p->colors[i]={(uint64_t)f,noFragment?0ull:(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
+  }
+  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=msaa2_samples(d.rasterSampleCount,gMsaa2);
+@@ -2678,6 +2788,14 @@ - (void)doesNotRecognizeSelector:(SEL)selector {
   NmbEvent *handle=nmb_event_new(gDevice,false);if(!handle)return nil;
   NBEvent *event=[NBEvent new];event.handle=handle;return (id<MTLEvent>)event;
  }
@@ -1712,6 +1980,71 @@ index 28227206..0558fac4 100644
  - (id<MTLSharedEvent>)newSharedEvent {
   NmbEvent *handle=nmb_event_new(gDevice,true);if(!handle)return nil;
   NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
+@@ -2997,6 +3115,7 @@ static bool neverWritable(const void *pointer,size_t length) {
+  journalComputePipeline(fn,pipelineBegan,handle?nullptr:why.c_str());
+  if(!handle){NBLOG_PIPELINE(@"native-metal: compute pipeline (%@) refused: %s",[fn name],why.c_str());return nbFailed(error,@"compute pipeline",why);}
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.passName=[(NBFunction *)function name];gPipelines++;if(error)*error=nil;
++ if(reflection)*reflection=NBComputeReflection(function,options,state);
+  return (id<MTLComputePipelineState>)state;
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
+@@ -3024,7 +3143,8 @@ static bool neverWritable(const void *pointer,size_t length) {
+  journalComputePipeline([(id)fn isKindOfClass:[NBFunction class]]?fn:nil,pipelineBegan,handle?nullptr:why.c_str());
+  if(!handle){NBLOG_PIPELINE(@"native-metal: compute pipeline (%@) refused: %s",[fn name],why.c_str());return nbFailed(error,@"compute pipeline",why);}
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.passName=d.computeFunction.name?:d.label;gPipelines++;
+- if(error)*error=nil;return (id<MTLComputePipelineState>)state;
++ if(error)*error=nil;if(reflection)*reflection=NBComputeReflection(d.computeFunction,options,state);
++ return (id<MTLComputePipelineState>)state;
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(void (^)(id<MTLComputePipelineState>,NSError *))completionHandler {
+  auto box=std::make_shared<AsyncPipelineResult>();
+@@ -3114,7 +3234,8 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d op
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
+  id<MTLRenderPipelineState> state=(id<MTLRenderPipelineState>)sweetRenderPipeline(d,options,0,error);
+- if(reflection)*reflection=state && (options & (MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo))?NBRenderReflection(d):nil;
++ if(reflection){*reflection=state && (options & (MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo))?NBRenderReflection(d):nil;
++  static std::atomic<int> n;if(!*reflection && state && n++<20)sm2_logs([NSString stringWithFormat:@"native-metal: no reflection for (%@, %@) options %lu",d.vertexFunction.name,d.fragmentFunction.name,(unsigned long)options].UTF8String);}
+  return state;
+ }
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
+diff --git a/tools/ios27/metal2/Nothing.inc b/tools/ios27/metal2/Nothing.inc
+new file mode 100644
+index 00000000..3a5ae58d
+--- /dev/null
++++ b/tools/ios27/metal2/Nothing.inc
+@@ -0,0 +1 @@
++static const unsigned char nb_nothing_metallib[]={77,84,76,66,1,0,2,0,7,0,0,130,16,0,0,0,116,37,0,0,0,0,0,0,88,0,0,0,0,0,0,0,177,1,0,0,0,0,0,0,61,2,0,0,0,0,0,0,24,0,0,0,0,0,0,0,85,2,0,0,0,0,0,0,24,0,0,0,0,0,0,0,109,2,0,0,0,0,0,0,48,33,0,0,0,0,0,0,3,0,0,0,145,0,0,0,78,65,77,69,14,0,110,98,95,110,111,116,104,105,110,103,95,118,115,0,84,89,80,69,1,0,0,72,65,83,72,32,0,101,46,16,130,207,155,209,11,241,206,140,97,40,191,23,158,23,179,112,187,77,224,31,245,85,40,179,143,150,77,120,79,79,70,70,84,24,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,86,69,82,83,8,0,2,0,5,0,3,0,0,0,77,68,83,90,8,0,48,11,0,0,0,0,0,0,82,70,76,84,8,0,4,0,0,0,0,0,0,0,69,78,68,84,145,0,0,0,78,65,77,69,14,0,110,98,95,110,111,116,104,105,110,103,95,102,115,0,84,89,80,69,1,0,1,72,65,83,72,32,0,113,117,113,96,87,162,225,180,16,191,113,17,240,211,28,239,217,205,8,46,127,156,123,91,246,216,112,41,248,54,94,204,79,70,70,84,24,0,8,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,48,11,0,0,0,0,0,0,86,69,82,83,8,0,2,0,5,0,3,0,0,0,77,68,83,90,8,0,48,11,0,0,0,0,0,0,82,70,76,84,8,0,195,0,0,0,0,0,0,0,69,78,68,84,143,0,0,0,78,65,77,69,12,0,110,98,95,101,109,112,116,121,95,102,115,0,84,89,80,69,1,0,1,72,65,83,72,32,0,58,169,252,83,161,131,34,92,67,60,49,105,11,2,94,22,158,200,202,83,173,101,7,83,87,106,201,53,11,85,7,128,79,70,70,84,24,0,16,0,0,0,0,0,0,0,16,0,0,0,0,0,0,0,96,22,0,0,0,0,0,0,86,69,82,83,8,0,2,0,5,0,3,0,0,0,77,68,83,90,8,0,208,10,0,0,0,0,0,0,82,70,76,84,8,0,75,1,0,0,0,0,0,0,69,78,68,84,82,76,83,84,16,0,157,35,0,0,0,0,0,0,215,1,0,0,0,0,0,0,85,85,73,68,16,0,55,98,11,189,208,37,51,194,130,71,181,114,78,222,102,194,69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,69,78,68,84,222,192,23,11,0,0,0,0,20,0,0,0,16,11,0,0,255,255,255,255,66,67,192,222,53,20,0,0,3,0,0,0,98,12,48,36,128,16,5,200,20,0,0,0,33,12,0,0,137,2,0,0,11,2,33,0,2,0,0,0,19,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,146,1,132,12,37,5,8,25,30,4,139,98,128,16,69,2,66,146,11,66,132,16,50,20,56,8,24,75,10,50,66,136,72,144,20,32,67,70,136,165,0,25,50,66,4,73,14,144,17,34,196,80,65,81,129,140,225,131,229,138,4,33,70,6,137,32,0,0,13,0,0,0,50,34,8,9,32,100,133,4,19,34,164,132,4,19,34,227,132,161,144,20,18,76,136,140,11,132,132,76,16,32,51,0,195,8,4,80,130,32,25,8,152,35,0,131,20,168,17,0,0,0,0,0,81,24,0,0,103,0,0,0,27,194,36,248,255,255,255,255,1,128,3,64,2,40,34,28,224,1,30,228,225,29,240,161,13,204,161,30,220,97,28,218,192,28,224,161,13,218,33,28,232,1,29,0,122,144,135,122,40,7,128,104,135,116,112,135,54,96,135,114,56,135,112,96,135,54,176,135,114,24,7,122,120,7,121,104,131,123,72,7,114,160,7,116,0,226,64,14,240,0,24,220,225,29,218,64,28,234,33,29,216,129,30,210,193,29,230,1,32,220,225,29,218,192,28,228,33,28,218,161,28,218,0,30,222,33,29,220,129,30,202,65,30,218,160,28,216,33,29,218,1,160,7,121,168,135,114,0,8,119,120,135,54,48,7,121,8,135,118,40,135,54,128,135,119,72,7,119,160,135,114,144,135,54,40,7,118,72,135,118,104,3,119,120,7,119,104,3,118,40,135,112,48,7,128,30,228,161,30,202,1,32,220,225,29,218,32,29,220,193,28,230,161,13,204,1,30,218,160,29,194,129,30,208,1,160,7,121,168,135,114,0,8,119,120,135,54,112,135,112,112,135,121,104,3,115,128,135,54,104,135,112,160,7,116,0,232,65,30,234,161,28,0,194,29,222,161,13,230,33,29,206,193,29,202,129,28,218,64,31,202,65,30,222,97,30,218,192,28,224,161,13,218,33,28,232,1,29,0,122,144,135,122,40,7,128,112,135,119,104,3,122,144,135,112,128,7,120,72,7,119,56,135,54,104,135,112,160,7,116,0,232,65,30,234,161,28,0,98,30,232,33,28,198,97,29,218,0,30,228,225,29,232,161,28,198,129,30,222,65,30,218,64,28,234,193,28,204,161,28,228,161,13,230,33,29,244,161,28,0,60,0,136,122,112,135,121,8,7,115,40,135,54,48,7,120,104,131,118,8,7,122,64,7,128,30,228,161,30,202,1,0,73,24,0,0,1,0,0,0,19,130,0,0,19,178,112,72,7,121,176,3,58,248,5,123,144,131,58,104,131,112,128,7,120,96,135,114,104,131,116,120,135,121,136,3,59,112,3,56,112,3,56,216,112,27,229,208,6,240,160,7,118,64,7,122,96,7,116,160,7,118,64,7,109,144,14,113,160,7,120,160,7,120,208,6,233,128,7,122,128,7,122,128,7,109,144,14,113,96,7,122,16,7,118,160,7,113,96,7,109,144,14,115,32,7,122,48,7,114,160,7,115,32,7,109,144,14,118,64,7,122,96,7,116,160,7,118,64,7,109,96,14,115,32,7,122,48,7,114,160,7,115,32,7,109,96,14,118,64,7,122,96,7,116,160,7,118,64,7,109,96,15,113,96,7,122,16,7,118,160,7,113,96,7,109,96,15,114,64,7,122,48,7,114,160,7,115,32,7,109,96,15,115,32,7,122,48,7,114,160,7,115,32,7,109,96,15,116,128,7,122,96,7,116,160,7,118,64,7,109,96,15,118,64,7,122,96,7,116,160,7,118,64,7,109,96,15,121,96,7,122,16,7,114,128,7,122,16,7,114,128,7,109,96,15,113,32,7,120,160,7,113,32,7,120,160,7,113,32,7,120,208,6,246,16,7,121,32,7,122,32,7,117,96,7,122,32,7,117,96,7,109,96,15,114,80,7,118,160,7,114,80,7,118,160,7,114,80,7,118,208,6,246,80,7,113,32,7,122,80,7,113,32,7,122,80,7,113,32,7,109,96,15,113,0,7,114,64,7,122,16,7,112,32,7,116,160,7,113,0,7,114,64,7,109,224,14,120,160,7,113,96,7,122,48,7,114,160,17,194,144,77,19,252,141,51,29,72,99,252,149,52,68,2,26,1,0,128,0,0,0,64,0,0,0,0,0,137,13,2,69,23,5,0,0,178,64,10,0,0,0,50,30,152,16,25,17,76,144,140,9,38,71,198,4,67,170,34,40,129,66,40,135,242,41,64,129,130,40,144,82,24,1,40,3,178,177,132,77,0,0,177,24,0,0,159,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,140,66,128,7,121,120,7,115,152,113,12,230,0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,5,61,136,67,56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,135,112,112,7,122,112,3,118,120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,51,16,196,29,222,33,28,216,33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,96,7,123,104,7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,95,8,135,113,24,135,114,152,135,121,152,129,44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,200,67,57,184,195,56,148,67,56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,199,105,135,112,88,135,114,112,131,116,104,7,120,96,135,116,24,135,116,160,135,25,206,83,15,238,0,15,242,80,14,228,144,14,227,64,15,225,32,14,236,80,14,51,32,40,29,220,193,30,194,65,30,210,33,28,220,129,30,220,224,28,228,225,29,234,1,30,102,24,81,56,176,67,58,156,131,59,204,80,36,118,96,7,123,104,7,55,96,135,119,120,7,120,152,81,76,244,144,15,240,80,14,51,30,106,30,202,97,28,232,33,29,222,193,29,126,1,30,228,161,28,204,33,29,240,97,6,84,133,131,56,204,195,59,176,67,61,208,67,57,252,194,60,228,67,59,136,195,59,176,195,140,197,10,135,121,152,135,119,24,135,116,8,7,122,40,7,114,152,129,92,227,16,14,236,192,14,229,80,14,243,48,35,193,210,65,30,228,225,23,216,225,29,222,1,30,102,72,25,59,176,131,61,180,131,27,132,195,56,140,67,57,204,195,60,184,193,57,200,195,59,212,3,60,204,72,180,113,8,7,118,96,7,113,8,135,113,88,135,25,219,198,14,236,96,15,237,224,6,240,32,15,229,48,15,229,32,15,246,80,14,110,16,14,227,48,14,229,48,15,243,224,6,233,224,14,228,80,14,248,48,35,226,236,97,28,194,129,29,216,225,23,236,33,29,230,33,29,196,33,29,216,33,29,232,33,31,102,32,157,59,188,67,61,184,3,57,148,131,57,204,88,188,112,112,7,119,120,7,122,8,7,122,72,135,119,112,135,25,212,23,14,233,32,15,110,96,14,245,224,14,227,64,15,233,240,14,238,240,11,231,32,15,239,80,15,240,48,15,0,0,0,121,32,0,0,165,0,0,0,50,154,8,20,2,133,140,39,70,70,200,17,50,100,212,32,232,87,0,0,139,98,97,27,180,65,115,80,108,28,25,48,145,1,0,0,83,68,75,32,86,101,114,115,105,111,110,119,99,104,97,114,95,115,105,122,101,97,105,114,46,109,97,120,95,100,101,118,105,99,101,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,99,111,110,115,116,97,110,116,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,104,114,101,97,100,103,114,111,117,112,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,114,101,97,100,95,119,114,105,116,101,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,115,97,109,112,108,101,114,115,65,112,112,108,101,32,109,101,116,97,108,32,118,101,114,115,105,111,110,32,51,50,48,50,51,46,57,50,50,32,40,109,101,116,97,108,102,101,45,51,50,48,50,51,46,57,50,50,46,52,41,77,101,116,97,108,97,105,114,46,99,111,109,112,105,108,101,46,100,101,110,111,114,109,115,95,100,105,115,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,97,115,116,95,109,97,116,104,95,101,110,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,114,97,109,101,98,117,102,102,101,114,95,102,101,116,99,104,95,101,110,97,98,108,101,97,105,114,46,112,111,115,105,116,105,111,110,97,105,114,46,97,114,103,95,116,121,112,101,95,110,97,109,101,102,108,111,97,116,52,0,164,57,0,0,0,0,0,0,48,130,80,4,35,8,6,51,130,80,8,35,8,197,48,130,80,16,35,8,69,49,130,80,24,35,8,197,49,130,80,32,35,8,69,50,130,80,40,35,8,197,50,130,48,0,51,12,81,32,205,48,76,2,53,195,80,13,214,12,67,69,88,51,12,85,97,205,48,84,198,53,195,80,29,216,12,67,133,100,51,4,201,12,67,164,109,51,16,10,183,109,51,4,203,12,1,51,67,208,204,48,56,15,52,67,192,6,51,0,51,12,93,27,184,65,125,0,199,113,28,199,113,28,199,113,28,39,6,98,32,6,98,32,6,98,32,6,98,96,137,1,26,88,150,37,6,28,36,35,129,9,186,136,141,205,174,205,165,237,141,172,142,173,204,197,140,45,236,108,110,20,164,243,62,48,8,3,49,24,3,50,56,133,141,205,174,205,37,141,172,204,141,110,148,160,12,110,9,75,147,115,177,43,147,155,75,123,115,27,37,48,131,163,194,210,228,92,216,194,220,206,234,194,206,202,190,236,202,228,230,210,222,220,70,9,206,224,166,176,52,57,151,177,183,54,184,52,182,178,175,55,56,186,180,55,183,185,81,6,52,72,3,53,56,37,44,77,206,197,174,76,142,174,12,111,148,192,13,0,169,24,0,0,37,0,0,0,11,10,114,40,135,119,128,7,122,88,112,152,67,61,184,195,56,176,67,57,208,195,130,230,28,198,161,13,232,65,30,194,193,29,230,33,29,232,33,29,222,193,29,22,52,227,96,14,231,80,15,225,32,15,228,64,15,225,32,15,231,80,14,244,176,128,129,7,121,40,135,112,96,7,118,120,135,113,8,7,122,40,7,114,88,112,156,195,56,180,1,59,164,131,61,148,195,2,107,28,216,33,28,220,225,28,220,32,28,228,97,28,220,32,28,232,129,30,194,97,28,208,161,28,200,97,28,194,129,29,216,97,193,1,15,244,32,15,225,80,15,244,128,14,0,0,0,0,209,16,0,0,6,0,0,0,7,204,60,164,131,59,156,3,59,148,3,61,160,131,60,148,67,56,144,195,1,0,0,0,97,32,0,0,9,0,0,0,19,4,65,44,16,0,0,0,5,0,0,0,20,99,17,32,8,130,40,24,128,32,8,162,96,0,128,32,8,226,31,0,25,0,0,0,113,32,0,0,3,0,0,0,50,14,16,34,132,0,128,5,0,0,0,0,0,0,0,0,101,12,0,0,31,0,0,0,18,3,148,240,0,0,0,0,3,0,0,0,13,0,0,0,11,0,0,0,76,0,0,0,1,0,0,0,88,0,0,0,0,0,0,0,88,0,0,0,1,0,0,0,112,0,0,0,0,0,0,0,24,0,0,0,25,0,0,0,0,0,0,0,13,0,0,0,49,0,0,0,0,0,0,0,112,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,13,0,0,0,0,0,0,0,13,0,0,0,255,255,255,255,0,36,0,0,0,0,0,0,93,12,0,0,16,0,0,0,18,3,148,113,0,0,0,0,110,98,95,110,111,116,104,105,110,103,95,118,115,51,50,48,50,51,46,57,50,50,46,52,97,105,114,54,52,95,118,50,53,45,97,112,112,108,101,45,105,111,115,49,54,46,48,46,48,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,222,192,23,11,0,0,0,0,20,0,0,0,16,11,0,0,255,255,255,255,66,67,192,222,53,20,0,0,3,0,0,0,98,12,48,36,128,16,5,200,20,0,0,0,33,12,0,0,126,2,0,0,11,2,33,0,2,0,0,0,19,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,146,1,132,12,37,5,8,25,30,4,139,98,128,12,69,2,66,146,11,66,100,16,50,20,56,8,24,75,10,50,50,136,72,144,20,32,67,70,136,165,0,25,50,66,4,73,14,144,145,33,196,80,65,81,129,140,225,131,229,138,4,25,70,6,137,32,0,0,11,0,0,0,50,34,200,8,32,100,133,4,147,33,164,132,4,147,33,227,132,161,144,20,18,76,134,140,11,132,100,76,16,24,35,0,37,0,101,32,96,142,0,12,82,128,0,0,81,24,0,0,106,0,0,0,27,118,36,248,255,255,255,255,1,144,136,112,128,7,120,144,135,119,192,135,54,48,135,122,112,135,113,104,3,115,128,135,54,104,135,112,160,7,116,0,232,65,30,234,161,28,0,162,29,210,193,29,218,128,29,202,225,28,194,129,29,218,192,30,202,97,28,232,225,29,228,161,13,238,33,29,200,129,30,208,1,128,3,96,112,135,119,104,3,113,168,135,116,96,7,122,72,7,119,152,7,128,112,135,119,104,3,115,144,135,112,104,135,114,104,3,120,120,135,116,112,7,122,40,7,121,104,131,114,96,135,116,104,7,128,30,228,161,30,202,1,32,220,225,29,218,192,28,228,33,28,218,161,28,218,0,30,222,33,29,220,129,30,202,65,30,218,160,28,216,33,29,218,161,13,220,225,29,220,161,13,216,161,28,194,193,28,0,122,144,135,122,40,7,128,112,135,119,104,131,116,112,7,115,152,135,54,48,7,120,104,131,118,8,7,122,64,7,128,30,228,161,30,202,1,32,220,225,29,218,192,29,194,193,29,230,161,13,204,1,30,218,160,29,194,129,30,208,1,160,7,121,168,135,114,0,8,119,120,135,54,152,135,116,56,7,119,40,7,114,104,3,125,40,7,121,120,135,121,104,3,115,128,135,54,104,135,112,160,7,116,0,232,65,30,234,161,28,0,194,29,222,161,13,232,65,30,194,1,30,224,33,29,220,225,28,218,160,29,194,129,30,208,1,160,7,121,168,135,114,0,136,121,160,135,112,24,135,117,104,3,120,144,135,119,160,135,114,24,7,122,120,7,121,104,3,113,168,7,115,48,135,114,144,135,54,152,135,116,208,135,114,0,240,0,32,234,193,29,230,33,28,204,161,28,218,192,28,224,161,13,218,33,28,232,1,29,0,122,144,135,122,40,7,96,3,33,252,255,255,255,255,0,72,27,136,225,255,255,255,255,7,64,2,73,24,0,0,3,0,0,0,19,130,96,66,32,76,8,6,0,0,0,0,19,178,112,72,7,121,176,3,58,248,5,123,144,131,58,104,131,112,128,7,120,96,135,114,104,131,116,120,135,121,136,3,59,112,3,56,112,3,56,216,112,27,229,208,6,240,160,7,118,64,7,122,96,7,116,160,7,118,64,7,109,144,14,113,160,7,120,160,7,120,208,6,233,128,7,122,128,7,122,128,7,109,144,14,113,96,7,122,16,7,118,160,7,113,96,7,109,144,14,115,32,7,122,48,7,114,160,7,115,32,7,109,144,14,118,64,7,122,96,7,116,160,7,118,64,7,109,96,14,115,32,7,122,48,7,114,160,7,115,32,7,109,96,14,118,64,7,122,96,7,116,160,7,118,64,7,109,96,15,113,96,7,122,16,7,118,160,7,113,96,7,109,96,15,114,64,7,122,48,7,114,160,7,115,32,7,109,96,15,115,32,7,122,48,7,114,160,7,115,32,7,109,96,15,116,128,7,122,96,7,116,160,7,118,64,7,109,96,15,118,64,7,122,96,7,116,160,7,118,64,7,109,96,15,121,96,7,122,16,7,114,128,7,122,16,7,114,128,7,109,96,15,113,32,7,120,160,7,113,32,7,120,160,7,113,32,7,120,208,6,246,16,7,121,32,7,122,32,7,117,96,7,122,32,7,117,96,7,109,96,15,114,80,7,118,160,7,114,80,7,118,160,7,114,80,7,118,208,6,246,80,7,113,32,7,122,80,7,113,32,7,122,80,7,113,32,7,109,96,15,113,0,7,114,64,7,122,16,7,112,32,7,116,160,7,113,0,7,114,64,7,109,224,14,120,160,7,113,96,7,122,48,7,114,160,17,194,144,77,19,252,141,51,29,72,99,252,133,52,68,2,154,0,0,128,0,0,0,64,0,0,0,0,128,33,82,67,5,64,0,8,0,0,0,2,0,0,0,0,72,108,16,40,10,40,0,0,144,5,2,10,0,0,0,50,30,152,16,25,17,76,144,140,9,38,71,198,4,67,98,17,148,64,33,148,67,249,20,160,64,65,20,72,41,140,0,148,1,117,44,97,19,0,0,177,24,0,0,159,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,140,66,128,7,121,120,7,115,152,113,12,230,0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,5,61,136,67,56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,135,112,112,7,122,112,3,118,120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,51,16,196,29,222,33,28,216,33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,96,7,123,104,7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,95,8,135,113,24,135,114,152,135,121,152,129,44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,200,67,57,184,195,56,148,67,56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,199,105,135,112,88,135,114,112,131,116,104,7,120,96,135,116,24,135,116,160,135,25,206,83,15,238,0,15,242,80,14,228,144,14,227,64,15,225,32,14,236,80,14,51,32,40,29,220,193,30,194,65,30,210,33,28,220,129,30,220,224,28,228,225,29,234,1,30,102,24,81,56,176,67,58,156,131,59,204,80,36,118,96,7,123,104,7,55,96,135,119,120,7,120,152,81,76,244,144,15,240,80,14,51,30,106,30,202,97,28,232,33,29,222,193,29,126,1,30,228,161,28,204,33,29,240,97,6,84,133,131,56,204,195,59,176,67,61,208,67,57,252,194,60,228,67,59,136,195,59,176,195,140,197,10,135,121,152,135,119,24,135,116,8,7,122,40,7,114,152,129,92,227,16,14,236,192,14,229,80,14,243,48,35,193,210,65,30,228,225,23,216,225,29,222,1,30,102,72,25,59,176,131,61,180,131,27,132,195,56,140,67,57,204,195,60,184,193,57,200,195,59,212,3,60,204,72,180,113,8,7,118,96,7,113,8,135,113,88,135,25,219,198,14,236,96,15,237,224,6,240,32,15,229,48,15,229,32,15,246,80,14,110,16,14,227,48,14,229,48,15,243,224,6,233,224,14,228,80,14,248,48,35,226,236,97,28,194,129,29,216,225,23,236,33,29,230,33,29,196,33,29,216,33,29,232,33,31,102,32,157,59,188,67,61,184,3,57,148,131,57,204,88,188,112,112,7,119,120,7,122,8,7,122,72,135,119,112,135,25,212,23,14,233,32,15,110,96,14,245,224,14,227,64,15,233,240,14,238,240,11,231,32,15,239,80,15,240,48,15,0,0,0,121,32,0,0,153,0,0,0,50,154,8,20,2,133,140,39,70,70,200,17,50,100,212,26,6,79,0,0,139,98,97,27,180,65,115,80,108,28,25,0,83,68,75,32,86,101,114,115,105,111,110,119,99,104,97,114,95,115,105,122,101,97,105,114,46,109,97,120,95,100,101,118,105,99,101,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,99,111,110,115,116,97,110,116,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,104,114,101,97,100,103,114,111,117,112,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,114,101,97,100,95,119,114,105,116,101,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,115,97,109,112,108,101,114,115,65,112,112,108,101,32,109,101,116,97,108,32,118,101,114,115,105,111,110,32,51,50,48,50,51,46,57,50,50,32,40,109,101,116,97,108,102,101,45,51,50,48,50,51,46,57,50,50,46,52,41,77,101,116,97,108,97,105,114,46,99,111,109,112,105,108,101,46,100,101,110,111,114,109,115,95,100,105,115,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,97,115,116,95,109,97,116,104,95,101,110,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,114,97,109,101,98,117,102,102,101,114,95,102,101,116,99,104,95,101,110,97,98,108,101,196,53,0,0,0,0,0,0,48,130,64,8,35,8,69,51,130,64,12,35,8,4,49,130,64,20,35,8,132,49,130,64,28,35,8,4,50,130,64,36,35,8,132,50,130,64,44,35,8,4,51,130,32,0,51,12,78,240,204,48,64,66,52,195,32,13,211,12,131,68,76,51,12,82,49,205,48,72,6,53,195,32,29,213,12,131,132,88,51,4,201,12,131,115,97,51,16,74,134,97,51,4,203,12,1,51,67,208,204,0,204,48,104,105,144,6,213,1,28,199,113,28,199,113,28,199,113,156,24,136,129,24,136,129,24,136,129,24,136,129,37,6,104,96,89,22,36,35,129,9,186,136,141,205,174,205,165,237,141,172,142,173,204,197,140,45,236,108,110,20,68,219,184,206,251,192,32,12,78,97,99,179,107,115,73,35,43,115,163,27,37,16,131,91,194,210,228,92,236,202,228,230,210,222,220,70,9,198,224,168,176,52,57,23,182,48,183,179,186,176,179,178,47,187,50,185,185,180,55,183,81,2,50,184,41,44,77,206,101,236,173,13,46,141,173,236,235,13,142,46,237,205,109,110,148,161,12,204,224,12,142,9,75,147,115,49,147,11,59,107,43,115,163,27,37,72,3,0,0,0,169,24,0,0,37,0,0,0,11,10,114,40,135,119,128,7,122,88,112,152,67,61,184,195,56,176,67,57,208,195,130,230,28,198,161,13,232,65,30,194,193,29,230,33,29,232,33,29,222,193,29,22,52,227,96,14,231,80,15,225,32,15,228,64,15,225,32,15,231,80,14,244,176,128,129,7,121,40,135,112,96,7,118,120,135,113,8,7,122,40,7,114,88,112,156,195,56,180,1,59,164,131,61,148,195,2,107,28,216,33,28,220,225,28,220,32,28,228,97,28,220,32,28,232,129,30,194,97,28,208,161,28,200,97,28,194,129,29,216,97,193,1,15,244,32,15,225,80,15,244,128,14,0,0,0,0,209,16,0,0,6,0,0,0,7,204,60,164,131,59,156,3,59,148,3,61,160,131,60,148,67,56,144,195,1,0,0,0,97,32,0,0,3,0,0,0,19,4,193,136,1,49,132,32,24,4,13,2,113,32,0,0,3,0,0,0,50,14,16,34,132,0,251,4,0,0,0,0,0,0,0,0,101,12,0,0,37,0,0,0,18,3,148,40,1,0,0,0,3,0,0,0,33,0,0,0,11,0,0,0,76,0,0,0,1,0,0,0,88,0,0,0,0,0,0,0,88,0,0,0,2,0,0,0,136,0,0,0,0,0,0,0,44,0,0,0,25,0,0,0,0,0,0,0,13,0,0,0,69,0,0,0,0,0,0,0,136,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,13,0,0,0,0,0,0,0,13,0,0,0,255,255,255,255,0,36,0,0,13,0,0,0,20,0,0,0,13,0,0,0,20,0,0,0,255,255,255,255,8,36,0,0,0,0,0,0,93,12,0,0,21,0,0,0,18,3,148,165,0,0,0,0,110,98,95,110,111,116,104,105,110,103,95,102,115,97,105,114,46,100,105,115,99,97,114,100,95,102,114,97,103,109,101,110,116,51,50,48,50,51,46,57,50,50,46,52,97,105,114,54,52,95,118,50,53,45,97,112,112,108,101,45,105,111,115,49,54,46,48,46,48,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,222,192,23,11,0,0,0,0,20,0,0,0,180,10,0,0,255,255,255,255,66,67,192,222,53,20,0,0,3,0,0,0,98,12,48,36,128,16,5,200,20,0,0,0,33,12,0,0,115,2,0,0,11,2,33,0,2,0,0,0,19,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,146,1,132,12,37,5,8,25,30,4,139,98,128,12,69,2,66,146,11,66,100,16,50,20,56,8,24,75,10,50,50,136,72,144,20,32,67,70,136,165,0,25,50,66,4,73,14,144,145,33,196,80,65,81,129,140,225,131,229,138,4,25,70,6,137,32,0,0,11,0,0,0,50,34,200,8,32,100,133,4,147,33,164,132,4,147,33,227,132,161,144,20,18,76,134,140,11,132,100,76,16,24,35,0,37,0,101,32,96,142,0,12,82,128,0,0,81,24,0,0,103,0,0,0,27,126,36,248,255,255,255,255,1,128,3,64,2,40,34,28,224,1,30,228,225,29,240,161,13,204,161,30,220,97,28,218,192,28,224,161,13,218,33,28,232,1,29,0,122,144,135,122,40,7,128,104,135,116,112,135,54,96,135,114,56,135,112,96,135,54,176,135,114,24,7,122,120,7,121,104,131,123,72,7,114,160,7,116,0,224,0,24,220,225,29,218,64,28,234,33,29,216,129,30,210,193,29,230,1,32,220,225,29,218,192,28,228,33,28,218,161,28,218,0,30,222,33,29,220,129,30,202,65,30,218,160,28,216,33,29,218,1,160,7,121,168,135,114,0,8,119,120,135,54,48,7,121,8,135,118,40,135,54,128,135,119,72,7,119,160,135,114,144,135,54,40,7,118,72,135,118,104,3,119,120,7,119,104,3,118,40,135,112,48,7,128,30,228,161,30,202,1,32,220,225,29,218,32,29,220,193,28,230,161,13,204,1,30,218,160,29,194,129,30,208,1,160,7,121,168,135,114,0,8,119,120,135,54,112,135,112,112,135,121,104,3,115,128,135,54,104,135,112,160,7,116,0,232,65,30,234,161,28,0,194,29,222,161,13,230,33,29,206,193,29,202,129,28,218,64,31,202,65,30,222,97,30,218,192,28,224,161,13,218,33,28,232,1,29,0,122,144,135,122,40,7,128,112,135,119,104,3,122,144,135,112,128,7,120,72,7,119,56,135,54,104,135,112,160,7,116,0,232,65,30,234,161,28,0,98,30,232,33,28,198,97,29,218,0,30,228,225,29,232,161,28,198,129,30,222,65,30,218,64,28,234,193,28,204,161,28,228,161,13,230,33,29,244,161,28,0,60,0,136,122,112,135,121,8,7,115,40,135,54,48,7,120,104,131,118,8,7,122,64,7,128,30,228,161,30,202,1,0,0,0,0,73,24,0,0,1,0,0,0,19,130,0,0,19,178,112,72,7,121,176,3,58,248,5,123,144,131,58,104,131,112,128,7,120,96,135,114,104,131,116,120,135,121,136,3,59,112,3,56,112,3,56,216,112,27,229,208,6,240,160,7,118,64,7,122,96,7,116,160,7,118,64,7,109,144,14,113,160,7,120,160,7,120,208,6,233,128,7,122,128,7,122,128,7,109,144,14,113,96,7,122,16,7,118,160,7,113,96,7,109,144,14,115,32,7,122,48,7,114,160,7,115,32,7,109,144,14,118,64,7,122,96,7,116,160,7,118,64,7,109,96,14,115,32,7,122,48,7,114,160,7,115,32,7,109,96,14,118,64,7,122,96,7,116,160,7,118,64,7,109,96,15,113,96,7,122,16,7,118,160,7,113,96,7,109,96,15,114,64,7,122,48,7,114,160,7,115,32,7,109,96,15,115,32,7,122,48,7,114,160,7,115,32,7,109,96,15,116,128,7,122,96,7,116,160,7,118,64,7,109,96,15,118,64,7,122,96,7,116,160,7,118,64,7,109,96,15,121,96,7,122,16,7,114,128,7,122,16,7,114,128,7,109,96,15,113,32,7,120,160,7,113,32,7,120,160,7,113,32,7,120,208,6,246,16,7,121,32,7,122,32,7,117,96,7,122,32,7,117,96,7,109,96,15,114,80,7,118,160,7,114,80,7,118,160,7,114,80,7,118,208,6,246,80,7,113,32,7,122,80,7,113,32,7,122,80,7,113,32,7,109,96,15,113,0,7,114,64,7,122,16,7,112,32,7,116,160,7,113,0,7,114,64,7,109,224,14,120,160,7,113,96,7,122,48,7,114,160,17,194,144,75,19,252,4,243,76,216,95,72,67,36,96,9,0,0,8,0,0,0,4,0,0,0,0,144,216,32,80,180,78,0,0,32,11,4,0,10,0,0,0,50,30,152,16,25,17,76,144,140,9,38,71,198,4,67,98,17,148,64,33,148,67,249,20,160,64,65,20,72,41,140,0,148,1,117,44,97,19,0,0,177,24,0,0,159,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,140,66,128,7,121,120,7,115,152,113,12,230,0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,5,61,136,67,56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,135,112,112,7,122,112,3,118,120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,51,16,196,29,222,33,28,216,33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,96,7,123,104,7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,95,8,135,113,24,135,114,152,135,121,152,129,44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,200,67,57,184,195,56,148,67,56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,199,105,135,112,88,135,114,112,131,116,104,7,120,96,135,116,24,135,116,160,135,25,206,83,15,238,0,15,242,80,14,228,144,14,227,64,15,225,32,14,236,80,14,51,32,40,29,220,193,30,194,65,30,210,33,28,220,129,30,220,224,28,228,225,29,234,1,30,102,24,81,56,176,67,58,156,131,59,204,80,36,118,96,7,123,104,7,55,96,135,119,120,7,120,152,81,76,244,144,15,240,80,14,51,30,106,30,202,97,28,232,33,29,222,193,29,126,1,30,228,161,28,204,33,29,240,97,6,84,133,131,56,204,195,59,176,67,61,208,67,57,252,194,60,228,67,59,136,195,59,176,195,140,197,10,135,121,152,135,119,24,135,116,8,7,122,40,7,114,152,129,92,227,16,14,236,192,14,229,80,14,243,48,35,193,210,65,30,228,225,23,216,225,29,222,1,30,102,72,25,59,176,131,61,180,131,27,132,195,56,140,67,57,204,195,60,184,193,57,200,195,59,212,3,60,204,72,180,113,8,7,118,96,7,113,8,135,113,88,135,25,219,198,14,236,96,15,237,224,6,240,32,15,229,48,15,229,32,15,246,80,14,110,16,14,227,48,14,229,48,15,243,224,6,233,224,14,228,80,14,248,48,35,226,236,97,28,194,129,29,216,225,23,236,33,29,230,33,29,196,33,29,216,33,29,232,33,31,102,32,157,59,188,67,61,184,3,57,148,131,57,204,88,188,112,112,7,119,120,7,122,8,7,122,72,135,119,112,135,25,212,23,14,233,32,15,110,96,14,245,224,14,227,64,15,233,240,14,238,240,11,231,32,15,239,80,15,240,48,15,0,0,0,121,32,0,0,153,0,0,0,50,154,8,20,2,133,140,39,70,70,200,17,50,100,212,26,6,79,0,0,139,98,97,27,180,65,115,80,108,28,25,0,83,68,75,32,86,101,114,115,105,111,110,119,99,104,97,114,95,115,105,122,101,97,105,114,46,109,97,120,95,100,101,118,105,99,101,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,99,111,110,115,116,97,110,116,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,104,114,101,97,100,103,114,111,117,112,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,114,101,97,100,95,119,114,105,116,101,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,115,97,109,112,108,101,114,115,65,112,112,108,101,32,109,101,116,97,108,32,118,101,114,115,105,111,110,32,51,50,48,50,51,46,57,50,50,32,40,109,101,116,97,108,102,101,45,51,50,48,50,51,46,57,50,50,46,52,41,77,101,116,97,108,97,105,114,46,99,111,109,112,105,108,101,46,100,101,110,111,114,109,115,95,100,105,115,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,97,115,116,95,109,97,116,104,95,101,110,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,114,97,109,101,98,117,102,102,101,114,95,102,101,116,99,104,95,101,110,97,98,108,101,196,53,0,0,0,0,0,0,48,130,64,4,35,8,5,51,130,64,8,35,8,196,48,130,64,16,35,8,68,49,130,64,24,35,8,196,49,130,64,32,35,8,68,50,130,64,40,35,8,196,50,130,32,0,51,12,78,240,204,48,64,66,52,195,32,13,211,12,131,68,76,51,12,82,49,205,48,72,6,53,195,32,29,213,12,131,132,88,51,4,201,12,131,115,97,51,16,74,134,97,51,4,203,12,1,51,67,208,204,0,204,48,104,105,144,6,213,1,28,199,113,28,199,113,28,199,113,156,24,136,129,24,136,129,24,136,129,24,136,129,37,6,104,96,89,22,36,35,129,9,186,136,141,205,174,205,165,237,141,172,142,173,204,197,140,45,236,108,110,20,68,219,184,206,251,192,32,12,78,97,99,179,107,115,73,35,43,115,163,27,37,16,131,91,194,210,228,92,236,202,228,230,210,222,220,70,9,198,224,168,176,52,57,23,182,48,183,179,186,176,179,178,47,187,50,185,185,180,55,183,81,2,50,184,41,44,77,206,101,236,173,13,46,141,173,236,235,13,142,46,237,205,109,110,148,161,12,204,224,12,142,9,75,147,115,49,147,11,59,107,43,115,163,27,37,72,3,0,0,0,169,24,0,0,37,0,0,0,11,10,114,40,135,119,128,7,122,88,112,152,67,61,184,195,56,176,67,57,208,195,130,230,28,198,161,13,232,65,30,194,193,29,230,33,29,232,33,29,222,193,29,22,52,227,96,14,231,80,15,225,32,15,228,64,15,225,32,15,231,80,14,244,176,128,129,7,121,40,135,112,96,7,118,120,135,113,8,7,122,40,7,114,88,112,156,195,56,180,1,59,164,131,61,148,195,2,107,28,216,33,28,220,225,28,220,32,28,228,97,28,220,32,28,232,129,30,194,97,28,208,161,28,200,97,28,194,129,29,216,97,193,1,15,244,32,15,225,80,15,244,128,14,0,0,0,0,209,16,0,0,6,0,0,0,7,204,60,164,131,59,156,3,59,148,3,61,160,131,60,148,67,56,144,195,1,0,0,0,97,32,0,0,1,0,0,0,19,4,1,2,113,32,0,0,3,0,0,0,50,14,16,34,132,0,242,4,0,0,0,0,0,0,0,0,101,12,0,0,31,0,0,0,18,3,148,240,0,0,0,0,3,0,0,0,11,0,0,0,11,0,0,0,76,0,0,0,1,0,0,0,88,0,0,0,0,0,0,0,88,0,0,0,1,0,0,0,112,0,0,0,0,0,0,0,22,0,0,0,25,0,0,0,0,0,0,0,11,0,0,0,47,0,0,0,0,0,0,0,112,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,11,0,0,0,0,0,0,0,11,0,0,0,255,255,255,255,0,36,0,0,0,0,0,0,93,12,0,0,15,0,0,0,18,3,148,111,0,0,0,0,110,98,95,101,109,112,116,121,95,102,115,51,50,48,50,51,46,57,50,50,46,52,97,105,114,54,52,95,118,50,53,45,97,112,112,108,101,45,105,111,115,49,54,46,48,46,48,0,0,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,191,0,0,0,82,66,85,70,175,0,0,0,0,0,0,24,0,0,0,65,73,82,82,16,0,24,0,4,0,16,0,0,0,0,0,0,0,20,0,16,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,16,0,0,0,4,0,0,0,1,0,0,0,0,0,0,0,2,0,0,0,52,0,0,0,4,0,0,0,200,255,255,255,2,0,2,0,16,0,0,0,12,0,8,0,0,0,0,0,0,0,4,0,12,0,0,0,4,0,0,0,6,0,0,0,102,108,111,97,116,52,0,0,244,255,255,255,3,0,0,0,12,0,0,0,8,0,12,0,4,0,8,0,8,0,0,0,16,0,0,0,4,0,0,0,1,0,0,0,1,0,0,0,13,0,0,0,110,98,95,110,111,116,104,105,110,103,95,118,115,0,0,0,69,78,68,84,136,0,0,0,82,66,85,70,120,0,0,0,0,0,0,0,20,0,0,0,65,73,82,82,0,0,10,0,24,0,4,0,16,0,20,0,10,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,16,0,0,0,4,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,12,0,0,0,8,0,14,0,4,0,8,0,8,0,0,0,1,0,0,0,12,0,0,0,0,0,6,0,8,0,4,0,6,0,0,0,4,0,0,0,13,0,0,0,110,98,95,110,111,116,104,105,110,103,95,102,115,0,0,0,69,78,68,84,140,0,0,0,82,66,85,70,124,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,20,0,0,0,65,73,82,82,0,0,10,0,24,0,4,0,16,0,20,0,10,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,16,0,0,0,4,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,12,0,0,0,8,0,14,0,4,0,8,0,8,0,0,0,1,0,0,0,12,0,0,0,0,0,6,0,8,0,4,0,6,0,0,0,4,0,0,0,11,0,0,0,110,98,95,101,109,112,116,121,95,102,115,0,69,78,68,84};
+diff --git a/tools/ios27/metal2/RenderReflection.h b/tools/ios27/metal2/RenderReflection.h
+index 0c41def7..ac50171f 100644
+--- a/tools/ios27/metal2/RenderReflection.h
++++ b/tools/ios27/metal2/RenderReflection.h
+@@ -1,4 +1,5 @@
+ #pragma once
++bool (*gNbIsNothing)(NSString *);   // set with the first stand-in
+ // Render resources are active stage bindings, unlike stitchable function parameters.
+ @interface NBStageBinding : NBKArgument
+ @end
+@@ -23,6 +24,7 @@
+ @end
+ static NSArray *NBStageResources(id function) {
+  if(!function)return @[];
++ if(gNbIsNothing && gNbIsNothing([(id<MTLFunction>)function name]))return @[];
+  NBKFunctionInfo *info=NBKInfoOf(function);
+  NSData *data=info.source.data;
+  if(!data.length || !info.name.length)return nil;
+diff --git a/tools/ios27/metal2/nothing.metal b/tools/ios27/metal2/nothing.metal
+new file mode 100644
+index 00000000..8f59668f
+--- /dev/null
++++ b/tools/ios27/metal2/nothing.metal
+@@ -0,0 +1,6 @@
++// stand-ins for VFX's functions that need argument buffers (not supported): they draw nothing. xcrun --sdk iphoneos metal -mios-version-min=16.0
++#include <metal_stdlib>
++using namespace metal;
++fragment void nb_nothing_fs(){discard_fragment();}
++vertex float4 nb_nothing_vs(){return float4(4,4,0,1);}
++fragment void nb_empty_fs(){}
 diff --git a/tools/ios27/s9/flash.sh b/tools/ios27/s9/flash.sh
 index 439d7115..de21c10a 100755
 --- a/tools/ios27/s9/flash.sh
@@ -1769,10 +2102,10 @@ index 00000000..9ceca29e
 +(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib s9sb.dylib kb.dylib looksmgr.ipa)
 diff --git a/tools/ios27/s9plus/cache-patches.py b/tools/ios27/s9plus/cache-patches.py
 new file mode 100755
-index 00000000..4326c939
+index 00000000..3ad6b350
 --- /dev/null
 +++ b/tools/ios27/s9plus/cache-patches.py
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,45 @@
 +#!/usr/bin/env python3
 +"""cache-patches.py CACHE_DIR [--check | --undo] : single-instruction changes in the iOS 27.2.1 (24B156) shared cache, in place.
 +Every word is compared with the one expected first; if any differs nothing at all is written."""
@@ -1795,6 +2128,8 @@ index 00000000..4326c939
 +  ('widgets-live','.17',0x5c9a818,0x9a890114,0xaa0803f4),
 +  # SpringBoard: the telephony daemon is asked for every 30 s, not every second (each try reset the idle timer)
 +  ('tel-retry','.36',0x6f64fbc,0x1e6e1000,0x1e67d000),
++  # SwiftUI's archived views (widgets): every VoiceOver description is taken as empty. Stocks spent 36 s of a core on them, was killed and began again
++  ('widget-axtext','.03',0x27fa3d8,0x3707f9c0,0x17ffffce),
 +  # MediaToolbox PKDGetSystemCPC: an error at once (its callers go on without it) instead of waiting for lskdd (FairPlay), which never starts here: mediaplaybackd was killed for it and the App Store's animated covers froze
 +  ('no-cpc','.05',0x71dcf08,0x97ec740b,0x12800000),
 +  # QuartzCore's own row alignment (layer stores): 64, what this GPU draws into
@@ -1836,7 +2171,7 @@ index 00000000..a2b932ef
 +}
 diff --git a/tools/ios27/s9plus/gpupri.c b/tools/ios27/s9plus/gpupri.c
 new file mode 100644
-index 00000000..dcc71313
+index 00000000..8c2b84ce
 --- /dev/null
 +++ b/tools/ios27/s9plus/gpupri.c
 @@ -0,0 +1,33 @@
@@ -1854,7 +2189,7 @@ index 00000000..dcc71313
 +static int is_off(void) { int f = open("/private/var/db/gpupri.off", 0);if (f >= 0) close(f);return f >= 0; }
 +static P begin(P p) {
 +	struct st s = *(struct st *)p;char n[40];free(p);snprintf(n, sizeof n, "mali +%lx", s.off);pthread_setname_np(n);
-+	if ((s.off == 0x32bf0 || s.off == 0x32f88 /* cache54, 56 */ || s.off == 0x330ec || s.off == 0x33484 /* cache57 */) && !is_off()) {
++	if ((s.off == 0x32bf0 || s.off == 0x32f88 /* cache54, 56 */ || s.off == 0x330ec || s.off == 0x33484 /* cache57 */ || s.off == 0x3316c || s.off == 0x33504 /* cache59 */) && !is_off()) {
 +		struct sp q = { 54 };int e = pthread_setschedparam(pthread_self(), 2, &q);char b[80];
 +		int c = open("/dev/console", 1 | 0x20000 | 4);if (c >= 0) { write(c, b, snprintf(b, sizeof b, "SCIONPRI: %s at 54 (%d)\n", n, e));close(c); }
 +	}
