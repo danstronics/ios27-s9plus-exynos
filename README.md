@@ -26,27 +26,28 @@ Tested on one phone, with builds up to 25 December 2026.
 
 ## Speed
 
-Average time per frame during fast scrolling on 25 December 2026, in milliseconds. 60 FPS needs 16.7 ms.
+Average time per frame during fast scrolling on the evening of 25 December 2026, in milliseconds. 60 FPS needs 16.7 ms.
 
 | Screen | 828 × 1702 (default) | 1170 × 2406 (earlier build) |
 | --- | --- | --- |
-| Notes | 16.7 | 20.1 |
 | Calendar | 16.7 | 16.7 |
+| App Library | 16.7 | 17.0 |
 | Messages | 16.9 | not measured |
-| Home | 17.1 | 18.3 |
-| App Library | 17.1 | 17.0 |
-| Settings | 17.3 | 16.8 |
-| Maps | 17.3 | 21.7 |
-| Safari | 18.3 | 17.6 |
-| Photos | 19.2 | 18.9 |
-| App Store | 24.4 | 20–21 |
+| Notes | 16.9 | 20.1 |
+| App Store | 17.2 | 20–21 |
+| Settings | 17.4 | 16.8 |
+| Maps | 17.5 | 21.7 |
+| Safari | 17.9 | 17.6 |
+| Home | 18.5 | 18.3 |
+| Photos | 18.9 | 18.9 |
 | Weather | about 30 | not measured properly |
 
-The first column comes from one or two runs on the current build. It leaves out frames drawn before the finger touches the screen, which the second column may still include, so compare the two with care.
+The first column comes from one run on the current build (Messages from an earlier one). It leaves out frames drawn before the finger touches the screen, which the second column may still include, so compare the two with care.
 
 - Safari stops for about 0.1 s when a scroll begins and its toolbar folds.
 - Photos has a few pauses of 70 to 100 ms.
-- App Store and Weather are limited by the CPU speed.
+- Weather is limited by the CPU speed.
+- Opening an app takes about a quarter of a second before the animation starts.
 - When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
 
 ## looksmgr

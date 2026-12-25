@@ -31,3 +31,11 @@
 - Weather's invisible animated sky is now shown once a second instead of 30 times. With Weather open and still, the CPU load of the whole phone fell from 118% to 3% of one core. Scrolling in Weather did not get faster. This change was measured on the phone, but it has not been through the long test above.
 - **Auto-brightness.** Tested with simulated light readings. The backlight went to its highest level (255) at 20,000 lux, settled at 131 at 300 lux and dimmed slowly in the dark. If brightness never changes, turn Auto-Brightness off and on again in Accessibility > Display & Text Size, which resets what iOS learned from the slider. The sensor properties iOS expects come from [UniXNU's QcomQshSensors](https://github.com/UniXNU/QcomQshSensors).
 - The kernel with auto-brightness and the Weather change then ran six more rounds of the app test with no restarted process.
+
+## Added on 25 December, evening
+
+- **The window server's GPU work now starts while the frame is still being prepared.** Before, the GPU waited for the whole frame. In Control Centre, the slowest 5% of frames went from 24 ms to 18 ms, and slow frames while it opens went from 33% to 10%. App Store scrolling went from 23.5 ms to about 17 ms per frame, together with the other driver changes of the day: smaller constant copies, shared cache cleaning and no list of every buffer at each submit.
+- `SWEET_MTL2_EAGER=0` in `/private/var/local/mtl2-env` turns the early start off.
+- Apps now convert video pictures on the CPU when VideoToolbox asks for its GPU scaler, which was much slower on this GPU. `SWEET_MTL2_VTGPU=1` restores the scaler.
+- The Files service (`fileproviderd`) no longer stops because the system volume is HFS+.
+- This build ran seven rounds of the app test with no crash and no restarted process. As before, the driver on the phone is the author's own build. The patches were checked to apply to a clean tree.

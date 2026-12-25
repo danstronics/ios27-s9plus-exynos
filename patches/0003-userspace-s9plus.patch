@@ -33,21 +33,583 @@ index 00000000..39be73b6
 +#define HAKIOS_ENC_FRAME        _IOWR('E', 0x31, struct hakios_enc_frame)
 +#define HAKIOS_ENC_CLOSE        _IO('E', 0x32)
 +#endif
+diff --git a/mali-metal/src/air.c b/mali-metal/src/air.c
+index 5154216a..fac0ce47 100644
+--- a/mali-metal/src/air.c
++++ b/mali-metal/src/air.c
+@@ -360,6 +360,132 @@ mm_dev_ext_find(const struct util_dynarray *binary, uint32_t code_size, struct m
+    return !memcmp(ext->magic, mm_dev_ext_magic, sizeof(ext->magic)) && !(ext->known >> MM_MAX_BUFFERS);
+ }
+ 
++/* drv61: constant buffers a vertex function reads at offsets that grow with the instance: k x (base instance +
++ * instance) + something bounded. Kept beside the binary before the device extents. */
++struct mm_inst_ext {
++   uint32_t k[MM_MAX_BUFFERS], end[MM_MAX_BUFFERS];
++   uint32_t known;
++   char magic[8];
++};
++static const char mm_inst_ext_magic[8] = {'m', 'm', 'i', 'n', 's', 't', 'x', '1'};
++
++/* s <= k x instance id + kb x base instance + c, for every value it takes */
++static bool
++mm_inst_bound(nir_shader *nir, struct hash_table *ht, nir_scalar s, unsigned depth, uint64_t *k, uint64_t *kb,
++              uint64_t *c)
++{
++   const uint64_t cap = 1ull << 24;
++   if (depth > 24)
++      return false;
++   *k = *kb = *c = 0;
++   if (nir_scalar_is_const(s)) {
++      *c = nir_scalar_as_uint(s);
++      return *c < cap;
++   }
++   if (nir_scalar_is_intrinsic(s)) {
++      nir_intrinsic_instr *in = nir_def_as_intrinsic(s.def);
++      if (in->intrinsic == nir_intrinsic_load_instance_id) {
++         *k = 1;
++         return true;
++      }
++      if (in->intrinsic == nir_intrinsic_load_base_instance ||
++          (in->intrinsic == nir_intrinsic_load_push_constant && nir_src_is_const(in->src[0]) &&
++           nir_intrinsic_base(in) + nir_src_as_uint(in->src[0]) + 4 * s.comp == 28 /* w[7] of mm_pass_draw */)) {
++         *kb = 1;
++         return true;
++      }
++      return false;
++   }
++   if (nir_scalar_is_alu(s)) {
++      uint64_t k0, b0, c0, k1, b1, c1;
++      switch (nir_scalar_alu_op(s)) {
++      case nir_op_extract_u16: /* no more than what it is cut out of, as long as it is the low half */
++      case nir_op_extract_u8: {
++         nir_scalar part = nir_scalar_chase_alu_src(s, 1);
++         if (!nir_scalar_is_const(part) || nir_scalar_as_uint(part))
++            return false;
++      }
++         FALLTHROUGH;
++      case nir_op_mov:
++      case nir_op_u2u32:
++      case nir_op_u2u16:
++         return mm_inst_bound(nir, ht, nir_scalar_chase_alu_src(s, 0), depth + 1, k, kb, c);
++      case nir_op_iadd:
++         if (!mm_inst_bound(nir, ht, nir_scalar_chase_alu_src(s, 0), depth + 1, &k0, &b0, &c0) ||
++             !mm_inst_bound(nir, ht, nir_scalar_chase_alu_src(s, 1), depth + 1, &k1, &b1, &c1))
++            return false;
++         *k = k0 + k1, *kb = b0 + b1, *c = c0 + c1;
++         return *k < cap && *kb < cap && *c < cap;
++      case nir_op_imul:
++      case nir_op_ishl: {
++         nir_scalar x = nir_scalar_chase_alu_src(s, 0), y = nir_scalar_chase_alu_src(s, 1);
++         const bool shift = nir_scalar_alu_op(s) == nir_op_ishl;
++         if (!shift && nir_scalar_is_const(x)) {
++            nir_scalar t = x;
++            x = y, y = t;
++         }
++         if (!nir_scalar_is_const(y) || !mm_inst_bound(nir, ht, x, depth + 1, &k0, &b0, &c0))
++            return false;
++         uint64_t m = nir_scalar_as_uint(y);
++         if (shift)
++            m = m < 24 ? 1ull << m : cap;
++         if (m >= cap || k0 * m >= cap || b0 * m >= cap || c0 * m >= cap)
++            return false;
++         *k = k0 * m, *kb = b0 * m, *c = c0 * m;
++         return true;
++      }
++      default:
++         return false;
++      }
++   }
++   return false;
++}
++
++static void
++mm_nir_inst_extents(nir_shader *nir, struct mm_inst_ext *ext)
++{
++   uint32_t dynamic = 0;
++   memset(ext, 0, sizeof(*ext));
++   memcpy(ext->magic, mm_inst_ext_magic, sizeof(ext->magic));
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_ubo)
++               continue;
++            if (!nir_src_is_const(intr->src[0])) {
++               dynamic = ~0u;
++               continue;
++            }
++            const uint64_t i = nir_src_as_uint(intr->src[0]);
++            if (i >= MM_MAX_BUFFERS)
++               continue;
++            uint64_t k, kb, c;
++            if (nir_src_num_components(intr->src[1]) != 1 ||
++                !mm_inst_bound(nir, NULL, nir_get_scalar(intr->src[1].ssa, 0), 0, &k, &kb, &c)) {
++               dynamic |= 1u << i;
++               continue;
++            }
++            const uint32_t bytes = intr->def.num_components * DIV_ROUND_UP(intr->def.bit_size, 8);
++            ext->k[i] = MAX3(ext->k[i], (uint32_t)k, (uint32_t)kb);
++            ext->end[i] = MAX2(ext->end[i], (uint32_t)c + bytes);
++         }
++      }
++   }
++   ext->known = BITFIELD_MASK(MM_MAX_BUFFERS) & ~dynamic;
++}
++
++static bool
++mm_inst_ext_find(const struct util_dynarray *binary, uint32_t code_size, struct mm_inst_ext *ext)
++{
++   if (code_size < sizeof(*ext) + 4 || code_size > binary->size)
++      return false;
++   memcpy(ext, (const uint8_t *)binary->data + code_size - sizeof(*ext), sizeof(*ext));
++   return !memcmp(ext->magic, mm_inst_ext_magic, sizeof(ext->magic)) && !(ext->known >> MM_MAX_BUFFERS);
++}
++
+ /* The code's size in a cached binary (past it: the extents, the constant data, the trailer), each extent found */
+ static uint32_t
+ mm_entry_code(const struct util_dynarray *binary, struct mm_ubo_ext *ubo, bool *has_ubo, struct mm_dev_ext *dev,
+@@ -1561,7 +1687,7 @@ mm_compile_air_linked(struct mm_device *dev, const struct mm_air_function *fn, c
+       binary.size -= 4;
+       memcpy(&out->sampler_slots, (uint8_t *)binary.data + binary.size, 4);
+    }
+-   if (hit && !mm_cache_only) {
++   if (hit) { /* drv61: a try that may only use the cache too: it answers miss, and the compile that follows upgrades the entry */
+       /* P7: an entry from before the extents (P6 and earlier) of a function that reads a constant buffer through a
+        * pointer: compiled again, once, and stored with them, or every draw of it copies 64 KiB a buffer. P8: the same
+        * for a vertex function's device buffers (from before P8), or every draw of it syncs the rest of the buffer. */
+@@ -1574,7 +1700,9 @@ mm_compile_air_linked(struct mm_device *dev, const struct mm_air_function *fn, c
+          memcpy(&buffers, (const uint8_t *)binary.data + binary.size - 16, 4);
+       const bool want_ubo = mm_ubo_mutation != 2 && mm_ubo_ext_wanted(fn, out->info.ubo_mask);
+       const bool want_dev = mm_dev_mutation != 2 && stage == MESA_SHADER_VERTEX && buffers;
+-      if (!code || (want_ubo && !has_ubo) || (want_dev && !has_dev)) {
++      struct mm_inst_ext inst;
++      const bool want_inst = stage == MESA_SHADER_VERTEX && has_ubo && (mm_ubo_ext_wanted(fn, out->info.ubo_mask) & ~uext.known);
++      if (!code || (want_ubo && !has_ubo) || (want_dev && !has_dev) || (want_inst && !mm_inst_ext_find(&binary, code, &inst))) {
+          util_dynarray_clear(&binary);
+          memset(&out->info, 0, sizeof(out->info));
+          memset(&layout, 0, sizeof(layout));
+@@ -1773,6 +1901,10 @@ mm_compile_air_linked(struct mm_device *dev, const struct mm_air_function *fn, c
+       const bool with_ext = mm_ubo_mutation != 2 && mm_ubo_ext_wanted(fn, ubo_mask);
+       if (with_ext)
+          mm_nir_ubo_extents(nir, &ext);
++      struct mm_inst_ext iext;
++      const bool with_inst = with_ext && stage == MESA_SHADER_VERTEX && (mm_ubo_ext_wanted(fn, ubo_mask) & ~ext.known);
++      if (with_inst)
++         mm_nir_inst_extents(nir, &iext);
+       pan_shader_compile(nir, &inputs, &binary, &out->info);
+       out->info.ubo_mask = ubo_mask; /* the compiler's is every UBO when it pushes none: the encoder binds these */
+       if (binary.size == 0) {
+@@ -1782,6 +1914,8 @@ mm_compile_air_linked(struct mm_device *dev, const struct mm_air_function *fn, c
+       /* The binary's trailer, cached with it: the constant data, its size and its uniform buffer (-1: none). */
+       const uint32_t csize = const_ubo >= 0 ? info.constant_data_size : 0;
+       const int32_t cubo = csize ? const_ubo : -1;
++      if (with_inst)
++         util_dynarray_append_array(&binary, uint8_t, &iext, sizeof(iext));
+       /* P8: the device extents, past the code, before the UBO extents (where P7's build looks for those) */
+       if (with_dev && kl.buffers)
+          util_dynarray_append_array(&binary, uint8_t, &dext, sizeof(dext));
+@@ -1835,6 +1969,13 @@ compiled:
+    struct mm_dev_ext dext;
+    bool has_ubo, has_dev;
+    uint32_t code_size = mm_entry_code(&binary, &ext, &has_ubo, &dext, &has_dev);
++   struct mm_inst_ext iext;
++   if (mm_inst_ext_find(&binary, code_size, &iext)) {
++      code_size -= sizeof(iext);
++      out->inst_known = iext.known;
++      memcpy(out->inst_k, iext.k, sizeof(iext.k));
++      memcpy(out->inst_end, iext.end, sizeof(iext.end));
++   }
+    if (has_ubo) {
+       /* P7: a constant buffer with no air.buffer_size is cut to what the loads reach (16 bytes at least) */
+       if (mm_ubo_mutation != 2) {
+@@ -1908,7 +2049,7 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
+ 
+    blake3_hash key;
+    struct mesa_blake3 b;
+-   const uint32_t sizes[4] = {MM_CACHE_VERSION | 0x100 /* index expressions evaluated */, sizeof(struct pan_shader_info), MM_KT_BYTES, MM_KERNEL_TRAILER};
++   const uint32_t sizes[4] = {MM_CACHE_VERSION | 0x100 /* index expressions evaluated */ | 0x200 /* drv61: extents */, sizeof(struct pan_shader_info), MM_KT_BYTES, MM_KERNEL_TRAILER};
+    const mesa_shader_stage stage = MESA_SHADER_COMPUTE;
+    _mesa_blake3_init(&b);
+    _mesa_blake3_update(&b, "mali-metal air kernel", 21);
+@@ -1989,6 +2130,8 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
+       struct pan_compile_inputs inputs = {.gpu_id = gpu_id};
+       pan_preprocess_nir(nir, gpu_id);
+       pan_postprocess_nir(nir, &inputs, &out->cs.info);
++      struct mm_ubo_ext ext;
++      mm_nir_ubo_extents(nir, &ext);
+       pan_shader_compile(nir, &inputs, &binary, &out->cs.info);
+       out->cs.info.ubo_mask = ubo_mask;
+       if (binary.size == 0) {
+@@ -1997,6 +2140,7 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
+       }
+       const uint32_t csize = const_ubo >= 0 ? info.constant_data_size : 0;
+       const int32_t cubo = csize ? const_ubo : -1;
++      util_dynarray_append_array(&binary, uint8_t, &ext, sizeof(ext));
+       if (csize)
+          util_dynarray_append_array(&binary, uint8_t, info.constant_data, csize);
+       const uint32_t trailer[MM_KERNEL_TRAILER] = {(uint32_t)kl.table, kl.buffers, info.threadgroup_bytes,
+@@ -2039,7 +2183,17 @@ compiled:;
+    out->tg_arg_base = trailer[4];
+    out->texture_sizes = trailer[5];
+    mm_air_constant_sizes(fn, out->cs.ubo_read);
+-   const uint32_t code_size = binary.size - tail - csize;
++   uint32_t code_size = binary.size - tail - csize;
++   struct mm_ubo_ext ext;
++   if (mm_ubo_ext_find(&binary, code_size, &ext)) {
++      u_foreach_bit(i, mm_ubo_ext_wanted(fn, out->cs.info.ubo_mask) & ext.known)
++         out->cs.ubo_read[i] = MAX2(ext.read[i], 16u);
++      memcpy(ext.magic, "code", 4); /* (found) */
++      const uint32_t consts = code_size;
++      code_size -= sizeof(ext);
++      if (csize) /* the constant data goes where the extents were: the rest of this function finds it past the code */
++         memmove((uint8_t *)binary.data + code_size, (const uint8_t *)binary.data + consts, csize);
++   }
+    out->cs.const_ubo = csize ? cubo : -1;
+    out->cs.table_ubo = -1; /* the kernel's own (out->table_ubo) is filled at dispatch */
+    out->cs.const_size = csize;
+diff --git a/mali-metal/src/drm_gpu.c b/mali-metal/src/drm_gpu.c
+index 4c6f889c..5b58f531 100644
+--- a/mali-metal/src/drm_gpu.c
++++ b/mali-metal/src/drm_gpu.c
+@@ -101,6 +101,108 @@ drm_clean(struct mm_drm_gpu *g, const struct mm_drm_bo *bo, const char *when, ui
+    return done;
+ }
+ 
++/* drv60: a big clean shared with helper threads. One job at a time (process wide); who finds it taken cleans alone. */
++extern void mm_thread_first(void);
++struct clean_part {
++   uintptr_t a, end;
++   bool keep; /* the GPU only reads it: clean, the lines stay for the processors' next reads */
++};
++#define CLEAN_CHUNK (128u << 10)
++#define CLEAN_HELPERS 2
++#define CLEAN_PARTS 512
++static struct {
++   pthread_mutex_t job, lock;
++   pthread_cond_t go, done;
++   struct clean_part part[CLEAN_PARTS];
++   unsigned n, next, in, gen, helpers;
++   bool open;
++} clean_pool = {.job = PTHREAD_MUTEX_INITIALIZER, .lock = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER,
++                .done = PTHREAD_COND_INITIALIZER};
++
++static void
++clean_lines(uintptr_t a, uintptr_t end, bool keep)
++{
++#if defined(__aarch64__)
++   a &= ~(uintptr_t)63;
++   if (keep)
++      for (; a < end; a += 64)
++         __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
++   else
++      for (; a < end; a += 64)
++         __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
++#endif
++}
++
++static void
++clean_work(void)
++{
++   unsigned i;
++   while ((i = __atomic_fetch_add(&clean_pool.next, 1, __ATOMIC_RELAXED)) < clean_pool.n)
++      clean_lines(clean_pool.part[i].a, clean_pool.part[i].end, clean_pool.part[i].keep);
++#if defined(__aarch64__)
++   __asm__ volatile("dsb sy" ::: "memory");
++#endif
++}
++
++static void *
++clean_helper(void *arg)
++{
++   (void)arg;
++   unsigned seen = 0;
++#if defined(__APPLE__)
++   pthread_setname_np("mali clean");
++#endif
++   mm_thread_first();
++   pthread_mutex_lock(&clean_pool.lock);
++   for (;;) {
++      while (!clean_pool.open || clean_pool.gen == seen)
++         pthread_cond_wait(&clean_pool.go, &clean_pool.lock);
++      seen = clean_pool.gen;
++      clean_pool.in++;
++      pthread_mutex_unlock(&clean_pool.lock);
++      clean_work();
++      pthread_mutex_lock(&clean_pool.lock);
++      if (!--clean_pool.in)
++         pthread_cond_signal(&clean_pool.done);
++   }
++   return NULL;
++}
++
++/* parts[0..n), each at most CLEAN_CHUNK, `bytes` in all; the pool's job lock is held */
++static void
++clean_run(unsigned n, uint64_t bytes)
++{
++   pthread_mutex_lock(&clean_pool.lock);
++   clean_pool.n = n;
++   __atomic_store_n(&clean_pool.next, 0, __ATOMIC_RELAXED);
++   const bool share = bytes >= (512u << 10);
++   if (share) {
++      while (clean_pool.helpers < CLEAN_HELPERS) {
++         pthread_t t;
++         pthread_attr_t at;
++         pthread_attr_init(&at);
++         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
++         const int r = pthread_create(&t, &at, clean_helper, NULL);
++         pthread_attr_destroy(&at);
++         if (r)
++            break;
++         clean_pool.helpers++;
++      }
++      clean_pool.gen++;
++      clean_pool.open = true;
++      pthread_cond_broadcast(&clean_pool.go);
++   }
++   pthread_mutex_unlock(&clean_pool.lock);
++   clean_work();
++   if (share) {
++      pthread_mutex_lock(&clean_pool.lock);
++      clean_pool.open = false;
++      while (clean_pool.in)
++         pthread_cond_wait(&clean_pool.done, &clean_pool.lock);
++      pthread_mutex_unlock(&clean_pool.lock);
++   }
++}
++
+ /* Imported buffers' lines out of the processors' caches (called with the lock held): every one (ranges NULL), or the
+  * part of each that the ranges cover; either way only what is mapped (drm_clean). */
+ static void
+@@ -108,7 +210,9 @@ drm_host_sync_ranges(struct mm_drm_gpu *g, const char *when, const struct mm_ran
+ {
+    if (!g->nr_host_bos)
+       return;
+-   uint64_t bytes = 0;
++   uint64_t bytes = 0, queued = 0;
++   unsigned parts = 0;
++   const bool pool = ranges && pthread_mutex_trylock(&clean_pool.job) == 0;
+    const uint64_t t0 = now_us();
+    for (unsigned i = 0; i < g->nr_bos; i++) {
+       const struct mm_drm_bo *bo = &g->bos[i];
+@@ -141,7 +245,22 @@ drm_host_sync_ranges(struct mm_drm_gpu *g, const char *when, const struct mm_ran
+          const uint64_t hi = hi_r < hi_b ? hi_r : hi_b;
+          if (lo < hi) {
+             if (all_mapped) {
+-               mm_cache_clean_invalidate((const char *)bo->cpu + (lo - bo->gpu), hi - lo);
++               if (pool) {
++                  uintptr_t a = (uintptr_t)bo->cpu + (lo - bo->gpu);
++                  const uintptr_t end = a + (hi - lo);
++                  while (a < end) {
++                     const uintptr_t stop = (a | (CLEAN_CHUNK - 1)) + 1, e = stop < end ? stop : end;
++                     if (parts == CLEAN_PARTS) {
++                        clean_run(parts, queued);
++                        parts = 0, queued = 0;
++                     }
++                     clean_pool.part[parts++] = (struct clean_part){a, e, !ranges[r].written};
++                     queued += e - a;
++                     a = e;
++                  }
++               } else {
++                  mm_cache_clean_invalidate((const char *)bo->cpu + (lo - bo->gpu), hi - lo);
++               }
+                bytes += hi - lo;
+             } else {
+                bytes += drm_clean(g, bo, when, lo - bo->gpu, hi - lo);
+@@ -149,6 +268,11 @@ drm_host_sync_ranges(struct mm_drm_gpu *g, const char *when, const struct mm_ran
+          }
+       }
+    }
++   if (pool) {
++      if (parts)
++         clean_run(parts, queued);
++      pthread_mutex_unlock(&clean_pool.job);
++   }
+    if (bytes) {
+       g->stats.host_syncs++;
+       g->stats.host_sync_bytes += bytes;
+@@ -387,21 +511,7 @@ drm_submit(void *impl, uint64_t vtc_jc, uint64_t frag_jc, uint64_t *seqno)
+ {
+    struct mm_drm_gpu *g = impl;
+    pthread_mutex_lock(&g->lock); /* one submission at a time, in seqno order */
+-   if (g->cap_handles < g->nr_bos) {
+-      const unsigned cap = g->nr_bos ? g->nr_bos : 1;
+-      uint32_t *h = realloc(g->handles, cap * sizeof(uint32_t));
+-      if (!h) {
+-         pthread_mutex_unlock(&g->lock);
+-         mm_set_error("mali-metal: out of memory");
+-         return false;
+-      }
+-      g->handles = h;
+-      g->cap_handles = cap;
+-   }
+-   uint32_t *handles = g->handles;
+    bool ok = false;
+-   for (unsigned i = 0; i < g->nr_bos; i++)
+-      handles[i] = g->bos[i].handle;
+    drm_host_sync(g, "before the submit");
+    g->stats.submits++;
+    g->stats.last_submit_vtc = g->stats.last_submit_frag = 0;
+@@ -421,9 +531,7 @@ drm_submit(void *impl, uint64_t vtc_jc, uint64_t frag_jc, uint64_t *seqno)
+    if (vtc_jc) {
+       struct drm_panfrost_submit s = {
+          .jc = vtc_jc,
+-         .out_sync = vtc_out,
+-         .bo_handles = (uintptr_t)handles,
+-         .bo_handle_count = g->nr_bos,
++         .out_sync = vtc_out, /* drv60: no list */
+       };
+       const int r = drmIoctl(g->fd, DRM_IOCTL_PANFROST_SUBMIT, &s);
+       g->stats.last_submit_vtc = r;
+@@ -442,8 +550,6 @@ drm_submit(void *impl, uint64_t vtc_jc, uint64_t frag_jc, uint64_t *seqno)
+          .in_syncs = vtc_jc ? (uintptr_t)&g->vtc_sync : 0,
+          .in_sync_count = vtc_jc ? 1 : 0,
+          .out_sync = *slot,
+-         .bo_handles = (uintptr_t)handles,
+-         .bo_handle_count = g->nr_bos,
+          .requirements = PANFROST_JD_REQ_FS,
+       };
+       const int r = drmIoctl(g->fd, DRM_IOCTL_PANFROST_SUBMIT, &s);
+diff --git a/mali-metal/src/encoder.c b/mali-metal/src/encoder.c
+index 16090df2..f576fee7 100644
+--- a/mali-metal/src/encoder.c
++++ b/mali-metal/src/encoder.c
+@@ -94,6 +94,20 @@ mm_log(const char *fmt, ...)
+       fprintf(stderr, "%s\n", line);
+ }
+ 
++void
++mm_thread_first(void) /* drv60 */
++{
++#if defined(__APPLE__)
++   const char *prog = getprogname();
++   if (prog && !strcmp(prog, "backboardd")) {
++      struct sched_param sp = {.sched_priority = 54};
++      pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
++   } else {
++      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++   }
++#endif
++}
++
+ void
+ mm_set_call(const char *call)
+ {
+@@ -3400,15 +3414,16 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
+       const bool strip = d->primitive == MM_PRIM_LINE_STRIP || d->primitive == MM_PRIM_TRIANGLE_STRIP;
+       const uint32_t restart = d->index_size == 2 ? UINT16_MAX : UINT32_MAX;
+       uint32_t lo = UINT32_MAX, hi = 0;
++      union {
++         uint16_t h[128];
++         uint32_t w[64];
++      } near; /* drv60: the indices are in write-combined memory: a read costs as much for 2 bytes as for 16 */
++      const uint32_t per = 256 / d->index_size;
+       for (uint32_t i = 0; i < d->vertex_count; i++) {
+-         uint32_t v;
+-         if (d->index_size == 2) {
+-            uint16_t h;
+-            memcpy(&h, (const char *)d->index_cpu + 2 * i, 2);
+-            v = h;
+-         } else {
+-            memcpy(&v, (const char *)d->index_cpu + 4 * i, 4);
+-         }
++         if (i % per == 0)
++            memcpy(&near, (const char *)d->index_cpu + (size_t)i * d->index_size,
++                   (size_t)MIN2(per, d->vertex_count - i) * d->index_size);
++         const uint32_t v = d->index_size == 2 ? near.h[i % per] : near.w[i % per];
+          if (strip && v == restart)
+             continue;
+          lo = MIN2(lo, v);
+@@ -3731,7 +3746,17 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
+                mm_set_error("mali-metal: not supported: constant buffer %u at an address off 16 bytes, not mapped", i);
+                return false;
+             }
+-            if (!(addr = mm_ubo_copy(pass, b, sh->ubo_read[i], &size)))
++            uint32_t reach = sh->ubo_read[i];
++            if (!reach && !stage && ((sh->inst_known >> i) & 1)) /* drv61 */
++               reach = MAX2((uint32_t)MIN2((uint64_t)sh->inst_k[i] * ((uint64_t)d->base_instance + instances - 1) +
++                                              sh->inst_end[i], (uint64_t)65536), 16u);
++            if (size > 4096 && (!reach || reach > 4096)) {
++               static unsigned said;
++               if (__atomic_load_n(&said, __ATOMIC_RELAXED) < 60 && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 60)
++                  mm_log("mali-metal: whole copy: %s, stage %u buffer %u, %u bytes (bound %u), offset %u, %u vertices x %u",
++                         p->label, stage, i, size, reach, (unsigned)(b->gpu & 15), range, instances);
++            }
++            if (!(addr = mm_ubo_copy(pass, b, reach, &size)))
+                return false;
+          } else if (i < MM_MAX_BUFFERS) {
+             ubo_in_place[stage] |= 1u << i;
+diff --git a/mali-metal/src/mm_private.h b/mali-metal/src/mm_private.h
+index 3ec31a25..2f01dfbf 100644
+--- a/mali-metal/src/mm_private.h
++++ b/mali-metal/src/mm_private.h
+@@ -141,6 +141,8 @@ struct mm_device {
+  * reserves them in every fragment shader. */
+ #define MM_FS_FAU_WORDS 4
+ 
++void mm_thread_first(void); /* drv60: this thread as urgent as the compositor that waits for it */
++
+ struct mm_shader {
+    uint32_t sampler_slots; /* dense hardware index -> nth set bit in the Metal binding mask */
+    struct pan_shader_info info;
+@@ -155,6 +157,9 @@ struct mm_shader {
+    /* P5: bytes the function can read of constant buffer n (air.buffer_size), 0: not known. A copy of a constant
+     * buffer (setBytes:, an offset off 16 bytes) is cut to it (mm_ubo_copy). */
+    uint32_t ubo_read[MM_MAX_BUFFERS];
++   /* drv61 (vertex functions): constant buffer n, for bit n of inst_known, is read up to inst_k x (base instance +
++    * instances - 1) + inst_end bytes */
++   uint32_t inst_known, inst_k[MM_MAX_BUFFERS], inst_end[MM_MAX_BUFFERS];
+    /* P8 (vertex functions): device buffer n, for bit n of dev_known, is reached at offsets dev_k x vertex_id + c,
+     * dev_k in [dev_kmin, dev_kmax], c from dev_cmin to dev_end (the furthest byte); the rest is synced whole */
+    uint32_t dev_known;
 diff --git a/mali-metal/src/objects.c b/mali-metal/src/objects.c
-index c94ee5c4..6fbcd630 100644
+index c94ee5c4..80c1d267 100644
 --- a/mali-metal/src/objects.c
 +++ b/mali-metal/src/objects.c
-@@ -64,6 +64,9 @@ static const struct {
+@@ -64,6 +64,10 @@ static const struct {
  
  /* P10b: the driver calls a thread made while it encoded a command buffer (from mmd_command_buffer_new to its commit):
   * kernel buffers made (a resource cache miss), memory imported, pipelines compiled -- milliseconds and counts */
++extern void mm_thread_first(void);
 +#define MO_REF(x) ((void)__atomic_add_fetch(&(x)->refs, 1, __ATOMIC_RELAXED))
 +#define MO_UNREF(x) (__atomic_sub_fetch(&(x)->refs, 1, __ATOMIC_ACQ_REL)) /* what is left */
 +
  struct mo_costs {
     double create, import, compile;
     unsigned creates, imports, compiles;
-@@ -3087,7 +3090,7 @@ mo_xr_note(NmbEncoder *e, NmbTexture *t, bool load, bool store, bool discard)
+@@ -307,6 +311,8 @@ struct NmbQueue {
+    NmbCommandBuffer *sub_head, *sub_tail;
+    NmbCommandBuffer *cmp_head, *cmp_tail;
+    uint64_t next_ticket;
++   NmbCommandBuffer *eager; /* drv62: the open command buffer whose passes go ahead */
++   bool eager_busy;         /* the submit thread is in it */
+    unsigned in_complete; /* handed to the completion thread and not yet retired (their GPU work not waited for) */
+    bool threads_started, threads_failed, stopping;
+    pthread_t sub_thread, cmp_thread;
+@@ -384,6 +390,12 @@ struct NmbCommandBuffer {
+    NmbCommandBuffer *qnext;
+    struct mmd_pass *passes;
+    unsigned nr_passes, cap_passes;
++   /* drv62: passes [0, eager_end) are published to the submit thread before the commit (written with the queue's lock);
++    * arrays the growing list left behind stay until the end, that thread may be reading one */
++   unsigned eager_end, eager_runs;
++   bool eager_off;
++   struct mmd_pass *old_passes[12];
++   unsigned nr_old_passes;
+    void (*on_completed[4])(void *);
+    void *on_completed_ctx[4];
+    unsigned nr_on_completed;
+@@ -461,6 +473,8 @@ struct NmbEncoder {
+ };
+ 
+ static void mo_xr_uses_release(struct mmd_xr_use *xr, unsigned n);
++static bool mo_eager_ready(const NmbQueue *q);
++static void mo_eager_run(NmbQueue *q);
+ struct mmd_pass;
+ struct mo_conv_tex;
+ static void mo_conv_before(NmbCommandBuffer *cb, struct mmd_pass *rec);
+@@ -3087,7 +3101,7 @@ mo_xr_note(NmbEncoder *e, NmbTexture *t, bool load, bool store, bool discard)
        return false;
     }
     e->xr = n;
@@ -56,7 +618,7 @@ index c94ee5c4..6fbcd630 100644
     e->xr[e->nr_xr++] = (struct mmd_xr_use){root, load, store, discard};
     return true;
  }
-@@ -3660,7 +3663,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
+@@ -3660,7 +3674,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
        }
        if (format == 260 && kind == t->desc.type && (whole || (first == 0 && count == t->desc.levels &&
                                                               slices[0] == 0 && slices[1] == 1))) {
@@ -65,7 +627,7 @@ index c94ee5c4..6fbcd630 100644
           return t;
        }
        MMD_REFUSE("mali-metal: not supported: a view as format %llu, levels %llu+%llu of a Depth32Float_Stencil8 texture "
-@@ -3700,7 +3703,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
+@@ -3700,7 +3714,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
           return NULL;
        }
        v->keep = t;
@@ -74,7 +636,7 @@ index c94ee5c4..6fbcd630 100644
        return v;
     }
     uint32_t vbw, vbh, tbw, tbh;
-@@ -3735,7 +3738,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
+@@ -3735,7 +3749,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
     v->of = t;
     v->first_level = t->first_level + (unsigned)first;
     v->refs = 1;
@@ -83,7 +645,7 @@ index c94ee5c4..6fbcd630 100644
     v->desc = t->desc;
     v->desc.format = format;
     v->desc.levels = count;
-@@ -3815,7 +3818,7 @@ mo_texture_slice_image(NmbTexture *t, uint64_t level, uint64_t slice)
+@@ -3815,7 +3829,7 @@ mo_texture_slice_image(NmbTexture *t, uint64_t level, uint64_t slice)
  void
  mmd_texture_release(NmbTexture *t)
  {
@@ -92,7 +654,117 @@ index c94ee5c4..6fbcd630 100644
        return;
     for (unsigned l = 0; l < sizeof(t->level_view) / sizeof(t->level_view[0]); l++)
        mm_image_destroy(t->level_view[l]);
-@@ -6568,7 +6571,7 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
+@@ -4741,6 +4755,20 @@ mmd_command_buffer_new(NmbQueue *q)
+    return cb;
+ }
+ 
++static void
++mo_eager_drop(NmbCommandBuffer *cb)
++{
++   NmbQueue *q = cb->queue;
++   pthread_mutex_lock(&q->lock);
++   if (q->eager == cb)
++      q->eager = NULL;
++   while (q->eager_busy)
++      pthread_cond_wait(&q->idle_cond, &q->lock);
++   pthread_mutex_unlock(&q->lock);
++   if (cb->has_gpu_wait)
++      (void)q->device->gpu->ops->wait(q->device->gpu->impl, cb->last_seqno, UINT64_MAX);
++}
++
+ static void
+ mo_cb_destroy(NmbCommandBuffer *cb)
+ {
+@@ -4749,6 +4777,10 @@ mo_cb_destroy(NmbCommandBuffer *cb)
+    /* a command buffer that completed (status 4: every job done, none faulted or timed out) or was never committed gives
+     * its passes' buffers to the device's cache; one that errored gives them back to the kernel */
+    const bool gpu_done = cb->status == 4 || cb->status < 2;
++   if (!cb->committed && cb->eager_end) /* drv62: begun, then dropped */
++      mo_eager_drop(cb);
++   for (unsigned i = 0; i < cb->nr_old_passes; i++)
++      free(cb->old_passes[i]);
+    for (unsigned i = 0; i < cb->nr_passes; i++) {
+       mm_pass_destroy_done(cb->passes[i].pass, gpu_done);
+       mo_xr_uses_release(cb->passes[i].xr, cb->passes[i].nr_xr);
+@@ -5470,6 +5502,8 @@ mo_complete_thread(void *arg)
+    const bool fake = q->device->fake != NULL;
+    mo_tls_queue = q;
+    mo_tls_role = MO_ROLE_COMPLETE;
++   if (!strcmp(getprogname(), "backboardd"))
++      mm_thread_first(); /* drv60 */
+    for (;;) {
+       pthread_mutex_lock(&q->lock);
+       while (!q->cmp_head && !q->stopping)
+@@ -5532,6 +5566,10 @@ mo_run_synced_cb(NmbCommandBuffer *cb)
+ 
+    cb->gpu_start = mo_now();
+    unsigned i = 0;
++   if (cb->submitted_passes || cb->submit_failed) { /* drv62: begun before the commit, an event or a store came later */
++      i = cb->submitted_passes;
++      status = mo_retire_passes(cb, gpu, fake, 0, i, cb->last_seqno, cb->has_gpu_wait, cb->submit_failed ? 5 : 4, &hang_logged);
++   }
+    while (i < cb->nr_passes && status == 4) {
+       if (mo_waits_at(cb, i))
+          mo_scheduled(cb);
+@@ -5586,7 +5624,9 @@ mo_submit_thread(void *arg)
+    struct mm_gpu *gpu = q->device->gpu;
+    mo_tls_queue = q;
+    mo_tls_role = MO_ROLE_SUBMIT;
+-#if defined(STAR2_SUBMIT_QOS)
++   if (!strcmp(getprogname(), "backboardd"))
++      mm_thread_first();
++#if 0 /* drv60: a QoS would undo the fixed priority */
+    /* CoreAnimation's compositor and Home have a 16.7 ms deadline even
+     * when the queue was created by a lower-priority startup worker. */
+    const char *prog = getprogname();
+@@ -5601,8 +5641,12 @@ mo_submit_thread(void *arg)
+ #endif
+    for (;;) {
+       pthread_mutex_lock(&q->lock);
+-      while (!q->sub_head && !q->stopping)
+-         pthread_cond_wait(&q->sub_cond, &q->lock);
++      while (!q->sub_head && !q->stopping) {
++         if (mo_eager_ready(q))
++            mo_eager_run(q);
++         else
++            pthread_cond_wait(&q->sub_cond, &q->lock);
++      }
+       NmbCommandBuffer *cb = q->sub_head;
+       if (!cb && q->stopping) {
+          pthread_mutex_unlock(&q->lock);
+@@ -5612,6 +5656,8 @@ mo_submit_thread(void *arg)
+       if (!q->sub_head)
+          q->sub_tail = NULL;
+       cb->qnext = NULL;
++      if (q->eager == cb)
++         q->eager = NULL; /* (the rest of it below) */
+       cb->signals_after = mo_cb_signals_only(cb);
+       const bool synced = !cb->signals_after && mo_cb_needs_sync_steps(cb);
+       const double flow_t0 = mo_now();
+@@ -5645,9 +5691,10 @@ mo_submit_thread(void *arg)
+          cb->gpu_start = mo_now();
+          const uint32_t limit = mm_switch_pass_limit();
+          const unsigned sync_end = cb->nr_passes < limit ? cb->nr_passes : limit;
+-         mo_sync_segment(cb, gpu, 0, sync_end, false);
+-         for (unsigned i = 0; i < cb->nr_passes; i++) {
+-            if (i >= limit)
++         if (cb->submitted_passes < sync_end)
++            mo_sync_segment(cb, gpu, cb->submitted_passes, sync_end, false);
++         for (unsigned i = cb->submitted_passes; i < cb->nr_passes; i++) {
++            if (i >= limit || cb->submit_failed)
+                continue;
+             uint64_t seqno = 0;
+             if (!mo_submit_pass(cb, gpu, i, &seqno)) {
+@@ -6278,7 +6325,7 @@ static void
+ mo_pass_merge_try(NmbCommandBuffer *cb, NmbEncoder *e, int mode, uint64_t px)
+ {
+    int k = -1;
+-   for (unsigned back = 1; back <= MO_MERGE_WINDOW && back <= cb->nr_passes; back++)
++   for (unsigned back = 1; back <= MO_MERGE_WINDOW && back <= cb->nr_passes - cb->eager_end; back++)
+       if (mm_pass_same_targets(cb->passes[cb->nr_passes - back].pass, e->pass)) {
+          k = (int)(cb->nr_passes - back);
+          break;
+@@ -6568,7 +6615,7 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
           } else if (c->store == 3 && resolve && c->resolve_level == 0 && c->resolve_texture->desc.levels == 1) {
              NmbTexture *r = c->resolve_texture;
              if (mt->ms_shadow != r) {
@@ -101,7 +773,129 @@ index c94ee5c4..6fbcd630 100644
                 if (mt->ms_shadow)
                    mmd_texture_release(mt->ms_shadow);
                 mt->ms_shadow = r;
-@@ -8082,7 +8085,7 @@ mo_heap_round(uint64_t bytes)
+@@ -6648,6 +6695,92 @@ mmd_encoder_discard(NmbEncoder *e)
+ }
+ 
+ static void mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first);
++static bool mo_queue_start_threads(NmbQueue *q);
++
++enum { EAGER_RUN = 6, EAGER_FIRST = 4 };
++
++static bool
++mo_eager_on(void)
++{
++   static int on = -1;
++   int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
++   if (v < 0) {
++      const char *x = getenv("SWEET_MTL2_EAGER");
++      v = !(x && x[0] == '0') && !strcmp(getprogname(), "backboardd") && !mm_verbose && !mm_queue_mutation;
++      __atomic_store_n(&on, v, __ATOMIC_RELAXED);
++      if (v)
++         mm_log("mali-metal: passes go to the GPU while the frame is still encoded (drv62)");
++   }
++   return v;
++}
++
++/* The encoding thread, a pass just recorded: hands on the ended ones, all but the last, once there are enough. */
++static void
++mo_eager_publish(NmbCommandBuffer *cb)
++{
++   if (cb->eager_off || cb->committed || !mo_eager_on())
++      return;
++   if (cb->nr_event_ops || cb->nr_blits || mo_pass_has_xr_write(&cb->passes[cb->nr_passes - 1])) {
++      cb->eager_off = true; /* what follows waits for the commit, as before */
++      return;
++   }
++   const unsigned end = cb->nr_passes - 1;
++   if (end < cb->eager_end + (cb->eager_end ? EAGER_RUN : EAGER_FIRST))
++      return;
++   if (end > mm_switch_pass_limit()) {
++      cb->eager_off = true;
++      return;
++   }
++   NmbQueue *q = cb->queue;
++   mm_pass_barrier(); /* (what this thread wrote for them is out before the submit thread has them) */
++   pthread_mutex_lock(&q->lock);
++   if ((q->eager && q->eager != cb) || !mo_queue_start_threads(q)) {
++      cb->eager_off = !cb->eager_end;
++   } else {
++      q->eager = cb;
++      cb->eager_end = end;
++      pthread_cond_signal(&q->sub_cond);
++   }
++   pthread_mutex_unlock(&q->lock);
++}
++
++/* The submit thread, with the queue's lock, nothing committed waiting: the open command buffer's published passes. */
++static void
++mo_eager_run(NmbQueue *q)
++{
++   NmbCommandBuffer *cb = q->eager;
++   struct mm_gpu *gpu = q->device->gpu;
++   const unsigned end = cb->eager_end;
++   q->eager_busy = true;
++   pthread_mutex_unlock(&q->lock);
++   mo_state(q, MO_ROLE_SUBMIT, MO_SUBMITTING, 0);
++   const unsigned first = cb->submitted_passes;
++   if (!cb->submit_failed) {
++      cb->eager_runs++;
++      mo_sync_segment(cb, gpu, first, end, false);
++      for (unsigned i = first; i < end; i++) {
++         uint64_t seqno = 0;
++         if (!mo_submit_pass(cb, gpu, i, &seqno)) {
++            cb->submit_failed = true;
++            break;
++         }
++         cb->last_seqno = seqno;
++         cb->has_gpu_wait = true;
++         cb->submitted_passes = i + 1;
++      }
++   }
++   mo_state(q, MO_ROLE_SUBMIT, MO_IDLE, 0);
++   pthread_mutex_lock(&q->lock);
++   q->eager_busy = false;
++   pthread_cond_broadcast(&q->idle_cond);
++}
++
++static bool
++mo_eager_ready(const NmbQueue *q)
++{
++   return q->eager && !q->eager->submit_failed && q->eager->eager_end > q->eager->submitted_passes &&
++          q->in_complete < MO_MAX_INFLIGHT_CBS;
++}
+ 
+ bool
+ mmd_encoder_end(NmbEncoder *e)
+@@ -6674,16 +6807,26 @@ mmd_encoder_end(NmbEncoder *e)
+    }
+    if (cb->nr_passes == cb->cap_passes) {
+       unsigned cap = cb->cap_passes ? cb->cap_passes * 2 : 4;
+-      struct mmd_pass *n = realloc(cb->passes, cap * sizeof(*n));
++      struct mmd_pass *n;
++      if (cb->eager_end) { /* the submit thread may be reading the old one */
++         n = cb->nr_old_passes < 12 ? malloc(cap * sizeof(*n)) : NULL;
++         if (n) {
++            memcpy(n, cb->passes, cb->nr_passes * sizeof(*n));
++            cb->old_passes[cb->nr_old_passes++] = cb->passes;
++         }
++      } else {
++         n = realloc(cb->passes, cap * sizeof(*n));
++      }
+       if (!n) {
+          mmd_encoder_discard(e);
+          MMD_REFUSE("mali-metal: out of memory");
+          return false;
+       }
+-      cb->passes = n;
++      __atomic_store_n(&cb->passes, n, __ATOMIC_RELEASE);
+       cb->cap_passes = cap;
+    }
+    cb->passes[cb->nr_passes++] = rec;
++   mo_eager_publish(cb);
+    e->xr = NULL; /* the pass's now */
+    e->nr_xr = 0;
+    e->pass = NULL;
+@@ -8082,7 +8225,7 @@ mo_heap_round(uint64_t bytes)
  static void
  mo_heap_unref(struct NmbHeap *h)
  {
@@ -110,7 +904,7 @@ index c94ee5c4..6fbcd630 100644
        free(h);
  }
  
-@@ -8092,7 +8095,7 @@ mo_heap_drop(struct mo_heap_ref *r)
+@@ -8092,7 +8235,7 @@ mo_heap_drop(struct mo_heap_ref *r)
     if (!r->heap)
        return;
     if (!r->aliasable)
@@ -119,7 +913,7 @@ index c94ee5c4..6fbcd630 100644
     mo_heap_unref(r->heap);
     r->heap = NULL;
  }
-@@ -8215,8 +8218,8 @@ mo_heap_take(NmbHeap *h, const char *call, uint64_t bytes, uint64_t offset, stru
+@@ -8215,8 +8358,8 @@ mo_heap_take(NmbHeap *h, const char *call, uint64_t bytes, uint64_t offset, stru
                  (unsigned long long)at, (unsigned long long)h->size, (unsigned long long)h->used);
        return false;
     }
@@ -130,7 +924,7 @@ index c94ee5c4..6fbcd630 100644
     *r = (struct mo_heap_ref){.heap = h, .offset = at, .bytes = need};
     return true;
  }
-@@ -8263,7 +8266,7 @@ mmd_buffer_make_aliasable(const NmbBuffer *b)
+@@ -8263,7 +8406,7 @@ mmd_buffer_make_aliasable(const NmbBuffer *b)
     struct mo_heap_ref *r = (struct mo_heap_ref *)&b->heap;
     if (r->heap && !r->aliasable) {
        r->aliasable = true;
@@ -139,7 +933,7 @@ index c94ee5c4..6fbcd630 100644
     }
     return true;
  }
-@@ -8286,7 +8289,7 @@ mmd_texture_make_aliasable(const NmbTexture *t)
+@@ -8286,7 +8429,7 @@ mmd_texture_make_aliasable(const NmbTexture *t)
     struct mo_heap_ref *r = (struct mo_heap_ref *)&t->heap;
     if (r->heap && !r->aliasable) {
        r->aliasable = true;
@@ -148,7 +942,7 @@ index c94ee5c4..6fbcd630 100644
     }
     return true;
  }
-@@ -8937,7 +8940,7 @@ mo_conv_pass(NmbCommandBuffer *cb, NmbTexture *held, const struct mm_conv_key *k
+@@ -8937,7 +9080,7 @@ mo_conv_pass(NmbCommandBuffer *cb, NmbTexture *held, const struct mm_conv_key *k
        mmd_encoder_discard(e);
        return false;
     }
@@ -157,7 +951,7 @@ index c94ee5c4..6fbcd630 100644
     *u = (struct mmd_xr_use){.t = held};
     e->xr = u;
     e->nr_xr = 1;
-@@ -9095,7 +9098,7 @@ mo_conv_commit(NmbCommandBuffer *cb)
+@@ -9095,7 +9238,7 @@ mo_conv_commit(NmbCommandBuffer *cb)
           MMD_REFUSE("mali-metal: out of memory");
           return false;
        }
@@ -1691,8 +2485,49 @@ index 00000000..ea2edd59
 +	feature_say "undone (90-sensors.sh and 95-video.sh put their own libraries back when run again)"
 +}
 +feature_main "$@"
+diff --git a/tools/ios27/metal2/DrawNote.h b/tools/ios27/metal2/DrawNote.h
+index 39efe4ed..058ef482 100644
+--- a/tools/ios27/metal2/DrawNote.h
++++ b/tools/ios27/metal2/DrawNote.h
+@@ -199,6 +199,10 @@ static bool sweetDrawNoteDraw(id encoder,const char *how,NSUInteger count) {
+ // The pipeline side, installed at device open when SWEET_MTL2_DRAWNOTE is on:
+ // a pipeline made keeps its summary, a pipeline set is noted on the encoder.
+ static void sweetDrawNoteInstall() {
++ static const auto asked=[](const char *w)->bool {   // mtl2-env is read when the device opens, after this runs: look in the file itself
++  char b[4096]={0};int fd=open("/var/local/mtl2-env",O_RDONLY);if(fd<0)return false;const ssize_t n=read(fd,b,sizeof b-1);close(fd);return n>0 && strstr(b,w);
++ };
++ if(!asked("SWEET_MTL2_DRAWNOTE"))return;
+  if(!sweetDrawNoteOn())return;
+  Class methods=NSClassFromString(@"NBDeviceMethods"),encoder=NSClassFromString(@"NBRenderEncoder");
+  const SEL make=@selector(newRenderPipelineStateWithDescriptor:options:reflection:error:),set=@selector(setRenderPipelineState:);
+diff --git a/tools/ios27/metal2/FetchProbe.h b/tools/ios27/metal2/FetchProbe.h
+index 258f900f..a32f6d9e 100644
+--- a/tools/ios27/metal2/FetchProbe.h
++++ b/tools/ios27/metal2/FetchProbe.h
+@@ -205,6 +205,10 @@ static void sweetFetchSay(unsigned n,const char *what,const float *c,bool bytes)
+ // descriptor, and its encoder is marked with the probe number; with SWEET_MTL2_FBPROBE=3 every encoder keeps its
+ // color 0 texture (for the camera draw probe in DrawNote.h).
+ static void sweetFetchShadowEncoderInstall() {
++ static const auto asked=[](const char *w)->bool {   // mtl2-env is read when the device opens, after this runs: look in the file itself
++  char b[4096]={0};int fd=open("/var/local/mtl2-env",O_RDONLY);if(fd<0)return false;const ssize_t n=read(fd,b,sizeof b-1);close(fd);return n>0 && strstr(b,w);
++ };
++ if(!asked("SWEET_MTL2_FBPROBE"))return;
+  if(!sweetFetchProbeOn() && !sweetFetchShadowOn() && !sweetFetchDrawProbeOn())return;
+  Class cls=NSClassFromString(@"NBCommandBuffer");const SEL make=@selector(renderCommandEncoderWithDescriptor:);
+  Method m=cls?class_getInstanceMethod(cls,make):nullptr;
+@@ -222,6 +226,10 @@ static void sweetFetchShadowEncoderInstall() {
+ // Installed at device open when SWEET_MTL2_FBPROBE=2: a command buffer with a probe request commits, then a probe
+ // of the shadow follows it on its queue.
+ static void sweetFetchShadowInstall() {
++ static const auto asked=[](const char *w)->bool {   // mtl2-env is read when the device opens, after this runs: look in the file itself
++  char b[4096]={0};int fd=open("/var/local/mtl2-env",O_RDONLY);if(fd<0)return false;const ssize_t n=read(fd,b,sizeof b-1);close(fd);return n>0 && strstr(b,w);
++ };
++ if(!asked("SWEET_MTL2_FBPROBE"))return;
+  if(!sweetFetchShadowOn())return;
+  Class cls=NSClassFromString(@"NBCommandBuffer");const SEL commit=@selector(commit);
+  Method m=cls?class_getInstanceMethod(cls,commit):nullptr;
 diff --git a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
-index 28227206..24892a26 100644
+index 28227206..c8d3a37d 100644
 --- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
 +++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
 @@ -1,3 +1,7 @@
@@ -1853,7 +2688,15 @@ index 28227206..24892a26 100644
   return (id<MTLFunction>)function;
  }
  - (id<MTLFunction>)nb_newFunctionWithZeroConstants:(NSString *)name {
-@@ -1092,6 +1182,23 @@ - (void)refuse:(NSString *)what;
+@@ -1068,6 +1158,7 @@ @interface NBQueue : NBObject
+ @end
+ @interface NBCommandBuffer : NBObject {
+ @public
++ const void *owned[256];   // fe65: what resourceOwners holds already (it keeps them alive, so an address here is still that object)
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+  uint32_t passLogID,passLogEncoders;   // PassLog.h: its window and number (0: not logged), encoders so far
+@@ -1092,6 +1183,23 @@ - (void)refuse:(NSString *)what;
  - (void)noteTurned:(NBTexture *)texture;
  @end
  static void sweetEncodeTurns(NBCommandBuffer *commandBuffer);
@@ -1877,15 +2720,161 @@ index 28227206..24892a26 100644
  @interface NBEncoder : NBObject
  @property(nonatomic) NmbEncoder *handle;
  @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
-@@ -1188,6 +1295,7 @@ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)
+@@ -1150,6 +1258,12 @@ static void waitForResource(id resource) {
+  }
+  gTimeResourceWait.add(began);
+ }
++static inline void nbOwn(__unsafe_unretained NBCommandBuffer *c,__unsafe_unretained id o) {
++ if(!c || !o)return;
++ const uintptr_t a=(uintptr_t)(__bridge const void *)o;const void *&slot=c->owned[((a>>4)^(a>>12))&255];
++ if(slot==(const void *)a)return;
++ [c.resourceOwners addObject:o];slot=(const void *)a;
++}
+ @implementation NBEncoder
+ - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);if(_passLog){_passLog->head+=" (not ended)";passLogEnd(_passLog);}}
+ - (bool)check:(bool)ok what:(const char *)what {
+@@ -1178,7 +1292,7 @@ - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger
+  if(_refused)return;
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+  if(buffer) {
+-  [_commandBuffer.resourceOwners addObject:buffer];
++  nbOwn(_commandBuffer,buffer);
+   if([(NBBuffer *)buffer surfaceOwner]){[_commandBuffer.surfaces addObject:buffer];[_commandBuffer.writtenSurfaces addObject:buffer];}
+  }
+  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
+@@ -1188,7 +1302,8 @@ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)
   if(_refused)return;
   if(_passLog && stage!=1)passLogTex(_passLog,(unsigned)index,texture);
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
-+ if(texture && gTurnedLast){id<MTLTexture> read=sweetTurnedRead(texture);if(read!=texture){[_commandBuffer.resourceOwners addObject:texture];texture=read;}}
-  if(texture)[_commandBuffer.resourceOwners addObject:texture];
+- if(texture)[_commandBuffer.resourceOwners addObject:texture];
++ if(texture && gTurnedLast){id<MTLTexture> read=sweetTurnedRead(texture);if(read!=texture){nbOwn(_commandBuffer,texture);texture=read;}}
++ if(texture)nbOwn(_commandBuffer,texture);
   sweetDrawNoteTexture(self,stage,index,texture);
   if(texture && [(NBTexture *)texture surface]) {
-@@ -1665,23 +1773,43 @@ - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level
+   NBTexture *t=(NBTexture *)texture;
+@@ -1200,7 +1315,7 @@ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)
+    sweetYCbCrProbe(texture,t.surface,object_getClassName(self),stage,index,t.descriptor.format);sweetFetchSawYcc(t.descriptor.format);
+   }
+   if(stage==2 && sweetYCbCrFormat(t.descriptor.format))
+-   if(id<MTLTexture> flat=sweetYCbCrFlat(texture,t.surface,t.descriptor.format,_commandBuffer)){texture=flat;[_commandBuffer.resourceOwners addObject:flat];}
++   if(id<MTLTexture> flat=sweetYCbCrFlat(texture,t.surface,t.descriptor.format,_commandBuffer)){texture=flat;nbOwn(_commandBuffer,flat);}
+  }
+  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handleForUseIn:_commandBuffer.lazyTextures]:nullptr,(uint32_t)index) what:"setTexture"];
+ }
+@@ -1208,7 +1323,7 @@ - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint
+  passLogEnter(_passLog);
+  if(_refused)return;
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
+- if(sampler)[_commandBuffer.resourceOwners addObject:sampler];
++ if(sampler)nbOwn(_commandBuffer,sampler);
+  [self check:nmb_encoder_set_sampler(_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"];
+ }
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
+@@ -1219,13 +1334,13 @@ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)in
+ - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
+  if(_refused)return;
+  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
+- [_commandBuffer.resourceOwners addObject:fence];
++ nbOwn(_commandBuffer,fence);
+  NmbFence *handle=[(NBFence *)fence handle];
+  [self check:update?nmb_encoder_update_fence(_handle,handle,stages):nmb_encoder_wait_fence(_handle,handle,stages) what:update?"updateFence":"waitForFence"];
+ }
+ - (void)retainUsedResource:(id)r usage:(MTLResourceUsage)u {
+  if(!r)return;
+- [_commandBuffer.resourceOwners addObject:r];
++ nbOwn(_commandBuffer,r);
+  if(([r isKindOfClass:[NBTexture class]] && [(NBTexture *)r surface]) ||
+     ([r isKindOfClass:[NBBuffer class]] && [(NBBuffer *)r surfaceOwner])) {
+   [_commandBuffer.surfaces addObject:r];
+@@ -1249,8 +1364,8 @@ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  passLogEnter(self.passLog);
+  if(self.refused)return;
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+- [self.commandBuffer.resourceOwners addObject:state];
+- passLogName(self.passLog,[(NBComputePipeline *)state passName].UTF8String);
++ nbOwn(self.commandBuffer,state);
++ if(self.passLog)passLogName(self.passLog,[(NBComputePipeline *)state passName].UTF8String);
+  [self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"];
+ }
+ - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
+@@ -1291,9 +1406,9 @@ - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self retainUs
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c usage:(MTLResourceUsage)u {
+  for(NSUInteger i=0;i<c && r;i++)[self retainUsedResource:r[i] usage:u];
+ }
+-- (void)useHeap:(id<MTLHeap>)h {if(h)[self.commandBuffer.resourceOwners addObject:h];}
++- (void)useHeap:(id<MTLHeap>)h {if(h)nbOwn(self.commandBuffer,h);}
+ - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)c {
+- for(NSUInteger i=0;i<c && h;i++)if(h[i])[self.commandBuffer.resourceOwners addObject:h[i]];
++ for(NSUInteger i=0;i<c && h;i++)if(h[i])nbOwn(self.commandBuffer,h[i]);
+ }
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
+ - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c {(void)r;(void)c;}
+@@ -1311,8 +1426,8 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+  passLogEnter(self.passLog);
+  if(self.refused)return;
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+- passLogName(self.passLog,[(NBRenderPipeline *)state passName].UTF8String);
+- [self.commandBuffer.resourceOwners addObject:state];
++ if(self.passLog)passLogName(self.passLog,[(NBRenderPipeline *)state passName].UTF8String);
++ nbOwn(self.commandBuffer,state);
+  NBRenderPipeline *pipeline=(NBRenderPipeline *)state;
+  // A pipeline whose extended-range colors SWEET_MTL2_DEXR holds as RGBA16Float, drawn into a pass whose texture there kept
+  // its format (iOS 27: the app switcher's reduced background, a BGR10_XR IOSurface): the pipeline as the descriptor asked for those
+@@ -1368,7 +1483,7 @@ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+  passLogEnter(self.passLog);
+  if(self.refused)return;
+  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
+- if(state)[self.commandBuffer.resourceOwners addObject:state];
++ if(state)nbOwn(self.commandBuffer,state);
+  [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
+ }
+ - (void)setViewport:(MTLViewport)v {
+@@ -1447,7 +1562,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n index
+  passLogEnter(self.passLog);
+  if(self.refused)return;
+  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+- [self.commandBuffer.resourceOwners addObject:b];
++ nbOwn(self.commandBuffer,b);
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  passLogDraw(self.passLog,(uint64_t)n*i);
+  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
+@@ -1467,13 +1582,13 @@ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUI
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
+  (void)s;for(NSUInteger i=0;i<c && r;i++)[self retainUsedResource:r[i] usage:u];
+ }
+-- (void)useHeap:(id<MTLHeap>)h {if(h)[self.commandBuffer.resourceOwners addObject:h];}
+-- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s {(void)s;if(h)[self.commandBuffer.resourceOwners addObject:h];}
++- (void)useHeap:(id<MTLHeap>)h {if(h)nbOwn(self.commandBuffer,h);}
++- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s {(void)s;if(h)nbOwn(self.commandBuffer,h);}
+ - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)c {
+- for(NSUInteger i=0;i<c && h;i++)if(h[i])[self.commandBuffer.resourceOwners addObject:h[i]];
++ for(NSUInteger i=0;i<c && h;i++)if(h[i])nbOwn(self.commandBuffer,h[i]);
+ }
+ - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)c stages:(MTLRenderStages)s {
+- (void)s;for(NSUInteger i=0;i<c && h;i++)if(h[i])[self.commandBuffer.resourceOwners addObject:h[i]];
++ (void)s;for(NSUInteger i=0;i<c && h;i++)if(h[i])nbOwn(self.commandBuffer,h[i]);
+ }
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {(void)s;(void)after;(void)before;}
+ - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {(void)r;(void)c;(void)after;(void)before;}
+@@ -1492,7 +1607,7 @@ - (bool)buffers:(__unsafe_unretained id *)objects count:(size_t)count {
+  for(size_t i=0;i<count;i++)if(![objects[i] isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"missing or foreign blit buffer"];return false;}
+  for(size_t i=0;i<count;i++) {
+   id o=objects[i];
+-  [self.commandBuffer.resourceOwners addObject:o];
++  nbOwn(self.commandBuffer,o);
+   if([(NBBuffer *)o surfaceOwner])[self.commandBuffer.surfaces addObject:o];
+  }
+  return true;
+@@ -1502,7 +1617,7 @@ - (bool)textures:(__unsafe_unretained id *)objects count:(size_t)count {
+  for(size_t i=0;i<count;i++) {
+   id o=objects[i];
+   if(![o isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"missing or foreign blit texture"];return false;}
+-  [self.commandBuffer.resourceOwners addObject:o];
++  nbOwn(self.commandBuffer,o);
+   if([(NBTexture *)o surface])[self.commandBuffer.surfaces addObject:o];
+   [self.commandBuffer noteTurned:(NBTexture *)o];
+   passLogTex(self.passLog,99,(id<MTLTexture>)o);
+@@ -1665,23 +1780,43 @@ - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level
   gTurnPipelines[key]=state;
   return state;
  }
@@ -1942,7 +2931,7 @@ index 28227206..24892a26 100644
   }
   [commandBuffer.turned removeAllObjects];      // (the pass above reads the picture: it is not a new write of it)
  }
-@@ -1710,6 +1838,7 @@ - (void)noteTurned:(NBTexture *)texture {
+@@ -1710,6 +1845,7 @@ - (void)noteTurned:(NBTexture *)texture {
    if(!root.turnedTarget)continue;
    if(!_turned)_turned=[NSMutableSet set];
    [_turned addObject:root];
@@ -1950,7 +2939,7 @@ index 28227206..24892a26 100644
    return;
   }
  }
-@@ -1743,6 +1872,12 @@ - (NSMutableDictionary *)userDictionary {@synchronized(self){if(!_userDict)_user
+@@ -1743,6 +1879,12 @@ - (NSMutableDictionary *)userDictionary {@synchronized(self){if(!_userDict)_user
  // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
  - (CFTimeInterval)kernelStartTime {return 0;}
  - (CFTimeInterval)kernelEndTime {return 0;}
@@ -1963,7 +2952,7 @@ index 28227206..24892a26 100644
  - (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
  - (CFTimeInterval)GPUStartTime {return nmb_command_buffer_gpu_time(_handle,false);}
  - (CFTimeInterval)GPUEndTime {return nmb_command_buffer_gpu_time(_handle,true);}
-@@ -1758,6 +1893,7 @@ - (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)
+@@ -1758,6 +1900,7 @@ - (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)
   return encoder;
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
@@ -1971,7 +2960,7 @@ index 28227206..24892a26 100644
   return [self encoder:[NBComputeEncoder new] handle:self.committed?nullptr:nmb_compute_encoder_new(_handle) what:@"computeCommandEncoder"];
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
-@@ -1782,6 +1918,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(d
+@@ -1782,6 +1925,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(d
  - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:d];nbAppPresentTiming();}];}
  - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
   NmbRenderPassDescriptor pass={};
@@ -1979,7 +2968,24 @@ index 28227206..24892a26 100644
   unsigned extendedRangeColors=0;
   {
    id<MTLTexture> first=d.colorAttachments[0].texture;
-@@ -2173,11 +2310,12 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,BuiltRenderDescripto
+@@ -1810,6 +1954,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeIn
+  };
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
++  if(!c.texture)continue;
+   if(!attachment(c,pass.colors[i]))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign color attachment"];
+   if(c.texture && sweetExtendedRange(c.texture.pixelFormat))extendedRangeColors|=1u<<i;
+   pass.colors[i].clear[0]=c.clearColor.red;pass.colors[i].clear[1]=c.clearColor.green;pass.colors[i].clear[2]=c.clearColor.blue;pass.colors[i].clear[3]=c.clearColor.alpha;
+@@ -1870,7 +2015,7 @@ - (void)finish {
+  if(!self.failedLocally)flushSurfaces(_writtenSurfaces,true);
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+- if(_lazyTextures.count){NSArray *lazy=[_lazyTextures allObjects];[_lazyTextures removeAllObjects];[NBTexture lazySurfacesDone:lazy];}[_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[_resourceOwners removeAllObjects];
++ if(_lazyTextures.count){NSArray *lazy=[_lazyTextures allObjects];[_lazyTextures removeAllObjects];[NBTexture lazySurfacesDone:lazy];}[_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[_resourceOwners removeAllObjects];memset(owned,0,sizeof owned);
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+  NSArray *completedHandlers;
+  @synchronized(self){
+@@ -2173,11 +2318,12 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,BuiltRenderDescripto
   if(!b->vertexLinked.populate(d.vertexLinkedFunctions,p->vertex_linked,error) ||
      !b->fragmentLinked.populate(d.fragmentLinkedFunctions,p->fragment_linked,error))return false;
   p->vertex=[(NBFunction *)d.vertexFunction handle];p->fragment=d.fragmentFunction?[(NBFunction *)d.fragmentFunction handle]:nullptr;
@@ -1993,7 +2999,21 @@ index 28227206..24892a26 100644
        (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
   }
   p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=msaa2_samples(d.rasterSampleCount,gMsaa2);
-@@ -2678,6 +2816,14 @@ - (void)doesNotRecognizeSelector:(SEL)selector {
+@@ -2629,6 +2775,13 @@ - (id)copyWithZone:(NSZone *)zone {
+ }
+ @end
+ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
++static bool nbTooSlow(id function) {
++ static const bool on=!(getenv("SWEET_MTL2_VTGPU") && getenv("SWEET_MTL2_VTGPU")[0]=='1') && strcmp(getprogname(),"backboardd");
++ NSString *n=on?[function name]:nil;
++ if(![n hasPrefix:@"VTMTSComputeFunction"] || [n hasPrefix:@"VTMTSComputeFunction1x1"])return false;
++ static std::atomic<int> said{0};if(said.fetch_add(1)<3)NBLOG(@"native-metal: %@ left to the processors",n);
++ return true;
++}
+ @implementation NBDeviceMethods
+ - (NSString *)name {return gName;}
+ - (id)architecture {
+@@ -2678,6 +2831,14 @@ - (void)doesNotRecognizeSelector:(SEL)selector {
   NmbEvent *handle=nmb_event_new(gDevice,false);if(!handle)return nil;
   NBEvent *event=[NBEvent new];event.handle=handle;return (id<MTLEvent>)event;
  }
@@ -2008,7 +3028,15 @@ index 28227206..24892a26 100644
  - (id<MTLSharedEvent>)newSharedEvent {
   NmbEvent *handle=nmb_event_new(gDevice,true);if(!handle)return nil;
   NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
-@@ -2997,6 +3143,7 @@ static bool neverWritable(const void *pointer,size_t length) {
+@@ -2986,6 +3147,7 @@ static bool neverWritable(const void *pointer,size_t length) {
+   NBLOG_PIPELINE(@"native-metal: compute pipeline (%@) refused: a foreign function",[(id)function name]);
+   if(error)*error=nbError(@"foreign function");return nil;
+  }
++ if(nbTooSlow(function)){if(error)*error=nbError(@"left to the processors");return nil;}
+  const uint64_t pipelineBegan=nowUs();
+  NBFunction *fn=(NBFunction *)function;std::string why;
+  NmbComputePipeline *handle=(NmbComputePipeline *)gCompiler.sync([fn,options](std::string &err)->void * {
+@@ -2997,6 +3159,7 @@ static bool neverWritable(const void *pointer,size_t length) {
   journalComputePipeline(fn,pipelineBegan,handle?nullptr:why.c_str());
   if(!handle){NBLOG_PIPELINE(@"native-metal: compute pipeline (%@) refused: %s",[fn name],why.c_str());return nbFailed(error,@"compute pipeline",why);}
   NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.passName=[(NBFunction *)function name];gPipelines++;if(error)*error=nil;
@@ -2016,7 +3044,15 @@ index 28227206..24892a26 100644
   return (id<MTLComputePipelineState>)state;
  }
  - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
-@@ -3024,7 +3171,8 @@ static bool neverWritable(const void *pointer,size_t length) {
+@@ -3011,6 +3174,7 @@ static bool neverWritable(const void *pointer,size_t length) {
+   NBLOG_PIPELINE(@"native-metal: compute pipeline (%@) refused: %@",d.computeFunction.name,early.localizedDescription);
+   if(error)*error=early;return nil;
+  }
++ if(nbTooSlow(d.computeFunction)){if(error)*error=nbError(@"left to the processors");return nil;}
+  const uint64_t pipelineBegan=nowUs();
+  NSArray *archiveObjects=[d.binaryArchives copy];   // kept by the compile (it may outlive this call)
+  NBFunction *fn=(NBFunction *)d.computeFunction;std::string why;
+@@ -3024,7 +3188,8 @@ static bool neverWritable(const void *pointer,size_t length) {
   journalComputePipeline([(id)fn isKindOfClass:[NBFunction class]]?fn:nil,pipelineBegan,handle?nullptr:why.c_str());
   if(!handle){NBLOG_PIPELINE(@"native-metal: compute pipeline (%@) refused: %s",[fn name],why.c_str());return nbFailed(error,@"compute pipeline",why);}
   NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.passName=d.computeFunction.name?:d.label;gPipelines++;
@@ -2026,7 +3062,7 @@ index 28227206..24892a26 100644
  }
  - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(void (^)(id<MTLComputePipelineState>,NSError *))completionHandler {
   auto box=std::make_shared<AsyncPipelineResult>();
-@@ -3114,7 +3262,8 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d op
+@@ -3114,7 +3279,8 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d op
  - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                                                          reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
   id<MTLRenderPipelineState> state=(id<MTLRenderPipelineState>)sweetRenderPipeline(d,options,0,error);

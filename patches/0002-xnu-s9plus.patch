@@ -2341,7 +2341,7 @@ index 82846f5..604d137 100644
  
  	for (size_t i = 0; i < sizeof(kRules) / sizeof(kRules[0]); i++) {
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index abdb6a9..0957a33 100644
+index abdb6a9..2e807c2 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -1599,6 +1599,25 @@ os_fault_with_payload(struct proc *cur_proc,
@@ -2364,7 +2364,7 @@ index abdb6a9..0957a33 100644
 +}
 +
 +int hakios_quiet_audio = 180;   /* seconds of nothing but silence after which audiomxd is started afresh */
-+int hakios_drm_hold = 4;   /* seconds lskdd is kept once it has given up */
++int hakios_drm_hold = 900;   /* seconds lskdd is kept once it has given up */
 +int hakios_drm_holds;
 +
  /*
@@ -2406,7 +2406,7 @@ index edac75b..ba96977 100644
  
  int
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index 742c1f4..2b06368 100644
+index 742c1f4..5dd54a7 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -11445,6 +11445,26 @@ vfs_getextflags(mount_t mp)
@@ -2419,7 +2419,7 @@ index 742c1f4..2b06368 100644
 +static bool
 +star2_wants_apfs(void)
 +{
-+	static const char *const who[] = { "installd", "installcoordinat", "com.apple.Mobile", "unixnu-appinst", NULL };
++	static const char *const who[] = { "installd", "installcoordinat", "com.apple.Mobile", "unixnu-appinst", "fileproviderd", NULL };
 +	proc_t p = current_proc();
 +
 +	if (p == NULL || p == kernproc) {
