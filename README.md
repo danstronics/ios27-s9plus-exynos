@@ -37,17 +37,18 @@ Average time per frame during fast scrolling on the evening of 25 December 2026,
 | App Store | 17.2 | 20–21 |
 | Settings | 17.4 | 16.8 |
 | Maps | 17.5 | 21.7 |
-| Safari | 17.9 | 17.6 |
+| Safari | 17.9–19.0 | 17.6 |
 | Home | 18.5 | 18.3 |
-| Photos | 18.9 | 18.9 |
-| Weather | about 30 | not measured properly |
+| Photos | 18.9–19.2 | 18.9 |
+| Weather | about 20 | not measured properly |
 
 The first column comes from one run on the current build (Messages from an earlier one). It leaves out frames drawn before the finger touches the screen, which the second column may still include, so compare the two with care.
 
 - Safari stops for about 0.1 s when a scroll begins and its toolbar folds.
 - Photos has a few pauses of 70 to 100 ms.
-- Weather is limited by the CPU speed.
-- Opening an app takes about a quarter of a second before the animation starts.
+- Weather still drops about one frame in seven. An earlier figure of 30 ms here was too high: the test took lines missing from the USB log for pauses.
+- Control Centre pulled down quickly starts about 0.24 s after the finger touches.
+- Opening an app takes about a quarter of a second before the animation starts. In that time the CPU mostly waits for memory, so a faster clock hardly helps.
 - When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
 
 ## looksmgr

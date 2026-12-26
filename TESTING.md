@@ -39,3 +39,10 @@
 - Apps now convert video pictures on the CPU when VideoToolbox asks for its GPU scaler, which was much slower on this GPU. `SWEET_MTL2_VTGPU=1` restores the scaler.
 - The Files service (`fileproviderd`) no longer stops because the system volume is HFS+.
 - This build ran seven rounds of the app test with no crash and no restarted process. As before, the driver on the phone is the author's own build. The patches were checked to apply to a clean tree.
+
+## Added on 26 December
+
+- **Frames reach the screen sooner.** The kernel used to hand frames to the panel 1.5 ms after the panel had taken the previous one, so every finished frame waited about 15 ms, and a frame 1 ms late lost a whole refresh. Now the hand-over is 8 ms after, and a frame that just missed it is still shown in the same refresh if there is time.
+- Time from the finished drawing commands to the panel, fast swipes: Control Centre from about 20 to 12 ms, Settings from 27 to 20 ms. These times are calculated from the kernel's timeline, not filmed. The share of frames shown twice stayed about the same: 6% in Control Centre and 4% in Settings on the final build, against 4 to 10% before.
+- `kern.hakios.sweetfb_lock=1500` and `kern.hakios.sweetfb_late=0` bring the old behaviour back until the next restart.
+- The kernel with these settings ran nine rounds of the app test in two sessions with no crash.
