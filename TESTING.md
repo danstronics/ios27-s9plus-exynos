@@ -46,3 +46,6 @@
 - Time from the finished drawing commands to the panel, fast swipes: Control Centre from about 20 to 12 ms, Settings from 27 to 20 ms. These times are calculated from the kernel's timeline, not filmed. The share of frames shown twice stayed about the same: 6% in Control Centre and 4% in Settings on the final build, against 4 to 10% before.
 - `kern.hakios.sweetfb_lock=1500` and `kern.hakios.sweetfb_late=0` bring the old behaviour back until the next restart.
 - The kernel with these settings ran nine rounds of the app test in two sessions with no crash.
+- **Control Centre appears sooner.** iOS built two status bars again and prepared the keyboard at every opening, before the first frame. The bars are now kept between openings (upright only), and the window takes the keyboard 1.2 s later. First frame after a very fast swipe: 138 to 147 ms, against 241 to 249 ms with this turned off. Portrait screenshots looked the same with and without it. Control Centre in landscape was not checked.
+- `/private/var/db/ccb.off` (an empty file) turns this off.
+- After a restart with this change, six rounds of the app test ran without a SpringBoard restart. The audio service restarted once, for a reason that was not found.

@@ -3743,10 +3743,10 @@ index 00000000..32962b6a
 +}
 diff --git a/tools/ios27/s9plus/s9sb.m b/tools/ios27/s9plus/s9sb.m
 new file mode 100644
-index 00000000..07dce5a3
+index 00000000..fd4dbf29
 --- /dev/null
 +++ b/tools/ios27/s9plus/s9sb.m
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,296 @@
 +// s9sb.dylib: SpringBoard, made quicker on the S9. /private/var/local/oslog/s9sb.off turns it off (looked at every half second), for comparisons.
 +// 1. Control Centre keeps its glass between openings: UIKit drops and rebuilds the 24 buttons' glass (5 ms each) for a private trait that says nothing about how they look.
 +#import <UIKit/UIKit.h>
@@ -3910,10 +3910,34 @@ index 00000000..07dce5a3
 +	@try{if(state(k)==0&&k.isViewLoaded){[k beginAppearanceTransition:YES animated:NO];[k.view setNeedsLayout];[k.view layoutIfNeeded];[k endAppearanceTransition];[k beginAppearanceTransition:NO animated:NO];[k endAppearanceTransition];}}@catch(NSException *e){fprintf(LOGF,"s9sb: module %s: %s\n",object_getClassName(k),e.reason.UTF8String);}
 +	double d=CACurrentMediaTime()-t;after(.15,^{ready(a,w,spent+d);});
 +}
++// 11. Control Centre built its two status bars again at every opening, and made its window the key one (the keyboard's machinery), before its first frame: 80 of 125 ms.
++// The bars are kept from one opening to the next (upright only), the window becomes key 1.2 s later. /private/var/db/ccb.off: as Apple does it.
++static int inbeg,inbar;static long Hint=1;static id KeptB,KeptC;static __weak id KeptScene;
++static BOOL ccboff(void){return access("/private/var/db/ccb.off",F_OK)==0;}
++static BOOL again(UIView *k,CGRect f){if(!k||k.superview||Hint!=1||ccboff())return NO;k.transform=CGAffineTransformIdentity;k.frame=f;k.alpha=1;k.hidden=NO;return YES;}
++static id (*o_bar)(id,SEL,CGRect,id);
++static __attribute__((ns_returns_retained)) id n_bar(__attribute__((ns_consumed)) id s,SEL c,CGRect f,id sc){
++	if(sc&&KeptScene==sc&&again(KeptB,f))return KeptB;
++	typedef void *(*raw)(void*,SEL,CGRect,id);inbar++;id r=(__bridge_transfer id)((raw)o_bar)((__bridge_retained void*)s,c,f,sc);inbar--;
++	if(Hint==1){KeptB=r;KeptScene=sc;}return r;}
++static id (*o_wi)(id,SEL,CGRect,BOOL,BOOL,id);
++static __attribute__((ns_returns_retained)) id n_wi(__attribute__((ns_consumed)) id s,SEL c,CGRect f,BOOL a,BOOL b,id p){
++	const BOOL mine=inbeg&&!inbar&&NSThread.isMainThread;if(mine&&again(KeptC,f))return KeptC;
++	typedef void *(*raw)(void*,SEL,CGRect,BOOL,BOOL,id);id r=(__bridge_transfer id)((raw)o_wi)((__bridge_retained void*)s,c,f,a,b,p);if(mine&&Hint==1)KeptC=r;return r;}
++static void (*o_mode)(id,SEL,unsigned long,long);static void n_mode(id s,SEL c,unsigned long m,long o){if(m)Hint=o;o_mode(s,c,m,o);}
++static id (*o_beg)(id,SEL,BOOL,BOOL);static id n_beg(id s,SEL c,BOOL a,BOOL i){inbeg++;id r=o_beg(s,c,a,i);inbeg--;return r;}
++static void (*o_key)(id,SEL);static void n_key(UIWindow *s,SEL c){
++	if(ccboff()){o_key(s,c);return;}s.hidden=NO;
++	dispatch_after(dispatch_time(0,1200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(!s.hidden&&!s.isKeyWindow)o_key(s,c);});}
++static void ccbars(void){
++	hook(objc_getClass("CCUIStatusBar"),"initWithFrame:windowScene:",n_bar,&o_bar);hook(objc_getClass("STUIStatusBar_Wrapper"),"_initWithFrame:showForegroundView:wantsServer:inProcessStateProvider:",n_wi,&o_wi);
++	hook(objc_getClass("CCUIHeaderPocketView"),"setMode:orientationHint:",n_mode,&o_mode);hook(objc_getClass("CCUIMainViewController"),"_beginPresentationAnimated:interactive:",n_beg,&o_beg);
++	Class k=objc_getClass("SBControlCenterWindow");SEL q=sel_registerName("makeKeyAndVisible");Method m=k?class_getInstanceMethod(k,q):NULL;if(!m)return;
++	o_key=(void*)method_getImplementation(m);if(!class_addMethod(k,q,(IMP)n_key,method_getTypeEncoding(m)))method_setImplementation(m,(IMP)n_key);} // (its own: not every window's)
 +static void ccready(void){
 +	char b[8]={0};int fd=open("/private/var/local/oslog/s9sb.off",0);if(fd>=0){read(fd,b,7);close(fd);if(!*b||strchr(b,'c'))return;}
 +	for(UIScene *s in UIApplication.sharedApplication.connectedScenes)if([s isKindOfClass:UIWindowScene.class])for(UIWindow *w in ((UIWindowScene*)s).windows)
-+		if([w isKindOfClass:objc_getClass("SBControlCenterWindow")]&&w.hidden){NSMutableArray *a=[NSMutableArray new];modules(w.rootViewController,a);ready(a,w,0);return;}
++		if([w isKindOfClass:objc_getClass("SBControlCenterWindow")]&&w.hidden){NSMutableArray *a=[NSMutableArray new];modules(w.rootViewController,a);ready(a,w,0);if(!KeptB&&!ccboff()&&o_bar){id x=n_bar([objc_getClass("CCUIStatusBar") alloc],sel_registerName("initWithFrame:windowScene:"),CGRectZero,s);(void)x;}return;}
 +}
 +// 7. iOS knows screens by width and height, and takes the largest one that fits in both: ours, shorter than the iPhone as wide, got the small margins, icons and widgets of an old small iPhone. Told instead: the iPhone of the same width.
 +// (Apple's own switch for it, _SBHScreenTypeLookupCommon's: 24B156's addresses, checked by the code around them. /private/var/db/s9sb.type: a type's number, 0: as before)
@@ -4010,6 +4034,7 @@ index 00000000..07dce5a3
 +	for(NSString *n in @[UIAccessibilityReduceTransparencyStatusDidChangeNotification,UIAccessibilityDarkerSystemColorsStatusDidChangeNotification])[NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x){Gen++;}];
 +	for(NSString *n in @[@"UIViewGlassLegibilityUpdateNotification",@"UIViewGlassTintAmountUpdateNotification"]){int t;notify_register_dispatch(n.UTF8String,&t,dispatch_get_main_queue(),^(int q){Gen++;});}
 +	CCW=objc_getClass("SBControlCenterWindow");if(!CCW){fprintf(LOGF,"s9sb: no window class\n");return;}
++	ccbars();
 +	hook(objc_getClass("SBIconListView"),"setContentVisibility:",n_vis,&o_vis);
 +	hook(objc_getClass("SBHWidgetStackViewController"),"forcesVisible",n_fv,&o_fv);
 +	hook(objc_getClass("_UIMotionEffectEngine"),"_shouldGenerateUpdates",n_gen,&o_gen);
