@@ -91,3 +91,11 @@
 - 41 Apple apps were opened and photographed with Liquid Glass off. No other app had missing parts on its first page. Several photos were partly covered by a location alert.
 - Running the app test all day made Apple's server refuse the App Store's catalogue for a while (HTTP 429, too many requests).
 - The app test ran nine rounds on this build without a crash. The kernel and libraries compile from these patches.
+
+## Added on 2 January 2027, night
+
+- **CoreImage writes video pictures correctly.** Every 4:2:0 picture it drew had only its first four pixels; the rest stayed as it was. The Metal compiler dropped a matrix when a function returned it inside a struct that also held textures. A test drew a gradient into five formats: all are right now. The old and new compilers were compared on 11,094 system shaders: 9 changed, and none stopped compiling.
+- **Text in pictures can be read** (Live Text, Magnifier, any app that uses Apple's text recognition). Before, such an app crashed. The networks now run on the processors. A test picture with four lines was read without a mistake, from a pixel buffer and from a file. Live Text inside Photos was not tried. The detector's network comes from the iOS simulator on your Mac (see `docs/PROPRIETARY-FILES.md`).
+- **Camera apps get the 1080p, 720p and 640 × 480 presets.** Only Photo and 4K were offered before.
+- **Magnifier** asks for 1080p instead of 12-megapixel pictures: the camera service went from 415% to about 230% of a core, and the picture from 24 to 30 frames a second. Its Capture button no longer crashes the app. The phone lay in the dark, so the picture itself was not judged.
+- The changed `99-zs9plus.sh` step was not run on a whole root. Its two new scripts were run and undone on copies.

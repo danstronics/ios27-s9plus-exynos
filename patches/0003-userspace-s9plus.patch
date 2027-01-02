@@ -1469,7 +1469,7 @@ index 00000000..92d5a92e
 +SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_msc_format, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_msc_format, "I", "1: empty the volume (refused while the computer sees it); root only");
 diff --git a/mali-metal/src/air.c b/mali-metal/src/air.c
-index 5154216a..fac0ce47 100644
+index 5154216a..38e07568 100644
 --- a/mali-metal/src/air.c
 +++ b/mali-metal/src/air.c
 @@ -360,6 +360,132 @@ mm_dev_ext_find(const struct util_dynarray *binary, uint32_t code_size, struct m
@@ -1664,7 +1664,7 @@ index 5154216a..fac0ce47 100644
     blake3_hash key;
     struct mesa_blake3 b;
 -   const uint32_t sizes[4] = {MM_CACHE_VERSION | 0x100 /* index expressions evaluated */, sizeof(struct pan_shader_info), MM_KT_BYTES, MM_KERNEL_TRAILER};
-+   const uint32_t sizes[4] = {MM_CACHE_VERSION | 0x100 /* index expressions evaluated */ | 0x200 /* drv61: extents */, sizeof(struct pan_shader_info), MM_KT_BYTES, MM_KERNEL_TRAILER};
++   const uint32_t sizes[4] = {MM_CACHE_VERSION | 0x100 /* index expressions evaluated */ | 0x200 /* drv61: extents */ | 0x400 /* air63: matrices in returned structs */, sizeof(struct pan_shader_info), MM_KT_BYTES, MM_KERNEL_TRAILER};
     const mesa_shader_stage stage = MESA_SHADER_COMPUTE;
     _mesa_blake3_init(&b);
     _mesa_blake3_update(&b, "mali-metal air kernel", 21);
@@ -3492,10 +3492,10 @@ index 311f2251..263421bb 100644
  	}
 diff --git a/tools/ios27/camera/camera_rotate.c b/tools/ios27/camera/camera_rotate.c
 new file mode 100644
-index 00000000..bd2760f3
+index 00000000..5a0b7d0e
 --- /dev/null
 +++ b/tools/ios27/camera/camera_rotate.c
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,332 @@
 +/*
 + * The preview's rotation (25 December 2026, the S9+). CMCapture's preview stitcher turns and scales each picture with
 + * VideoToolbox's VTPixelRotationSession; without Apple's scaler that is done in software. This says how long it takes
@@ -3512,12 +3512,17 @@ index 00000000..bd2760f3
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <mach/mach_time.h>
++#include <mach/mach.h>
++#include <libkern/OSCacheControl.h>
 +void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 +#define say hakios_camera_say
 +typedef int (*rotate_fn)(id, SEL, void *, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect, BOOL);
 +static rotate_fn o_rotate;
 +typedef void (*render_fn)(id, SEL, void *, void *);
 +static render_fn o_render;
++/* VTPixelRotationSessionRotateImage itself (2 January 2027): other nodes call it directly (Magnifier's, four cores of vImage) */
++typedef int (*image_fn)(void *, CVPixelBufferRef, CVPixelBufferRef);
++static image_fn o_image;
 +static double ms_of(uint64_t t){static mach_timebase_info_data_t tb;if(!tb.denom)mach_timebase_info(&tb);return (double)t*tb.numer/tb.denom/1e6;}
 +#include "rot.inc"
 +#include <dispatch/dispatch.h>
@@ -3603,7 +3608,7 @@ index 00000000..bd2760f3
 +		}
 +	}
 +	CVPixelBufferUnlockBaseAddress(s, 0);
-+	int r = o_rotate(self, c, session, s, sr, d, dr, black);
++	int r = self == NULL ? o_image(session, s, d) : o_rotate(self, c, session, s, sr, d, dr, black);
 +	for (int way = 0; r == 0 && way < 8; way++) {
 +		double e[2] = { 0, 0 };
 +		turn(s, sr, m, dr, way, video);
@@ -3707,6 +3712,100 @@ index 00000000..bd2760f3
 +	sum += ms_of(mach_absolute_time() - t);
 +	if (++n % 150 == 0) { say("stitcher node %u: %.1f ms each, one every %.1f ms", n, sum / 150, gap / 150); sum = gap = 0; }
 +}
++static int
++n_image(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
++{
++	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++	static struct { struct key k; int way; unsigned n; double sum; } known[16];
++	static unsigned have;
++	uint64_t t = mach_absolute_time();
++	struct key k;
++	unsigned i = 0;
++	int r = 0, way = -1;
++
++	if (session == NULL || src == NULL || dst == NULL) {
++		return o_image(session, src, dst);
++	}
++	uint32_t sf = CVPixelBufferGetPixelFormatType(src), df = CVPixelBufferGetPixelFormatType(dst);
++	uint32_t W = (uint32_t)CVPixelBufferGetWidth(src), H = (uint32_t)CVPixelBufferGetHeight(src), w = (uint32_t)CVPixelBufferGetWidth(dst), h = (uint32_t)CVPixelBufferGetHeight(dst);
++	memset(&k, 0, sizeof k);
++	k = (struct key){ property(session, CFSTR("Rotation")), property(session, CFSTR("FlipHorizontalOrientation")), property(session, CFSTR("FlipVerticalOrientation")), W, H, sf, w, h, df, { 0 } };
++	pthread_mutex_lock(&lock);
++	while (i < have && memcmp(&known[i].k, &k, sizeof k) != 0) {
++		i++;
++	}
++	if (i == have && have < 16) {
++		bool can = sf == df && (sf == '420v' || sf == '420f') && !((W | H | w | h) & 1) && W <= 2240 && H <= 2240 && w <= 2240 && W >= 64 && H >= 64 && w >= 64 && h >= 64 &&
++		    W < 1.7 * w && W < 1.7 * h && H < 1.7 * w && H < 1.7 * h;
++		say("rotate image: %ux%u %c%c%c%c to %ux%u %c%c%c%c, turned %u flips %u %u%s", W, H, sf >> 24, sf >> 16, sf >> 8, sf, w, h, df >> 24, df >> 16, df >> 8, df, k.rotation, k.fh, k.fv, can ? "" : ": left to VideoToolbox");
++		known[i].way = can ? find_way(NULL, NULL, session, src, CGRectMake(0, 0, W, H), dst, CGRectMake(0, 0, w, h), YES, sf == '420v') : -1;
++		known[i].k = k;
++		have++;
++	}
++	way = i < have ? known[i].way : -1;
++	pthread_mutex_unlock(&lock);
++	if (way >= 0) {
++		turn(src, CGRectMake(0, 0, W, H), dst, CGRectMake(0, 0, w, h), way, sf == '420v');
++		CVBufferPropagateAttachments(src, dst);
++	} else {
++		r = o_image(session, src, dst);
++	}
++	if (i < have) {
++		known[i].sum += ms_of(mach_absolute_time() - t);
++		if (++known[i].n % 300 == 0) {
++			say("rotate image %ux%u to %ux%u, %u: %.1f ms each, way %d", W, H, w, h, known[i].n, known[i].sum / 300, way);
++			known[i].sum = 0;
++		}
++	}
++	return r;
++}
++/* room for the four instructions the patch covers and the jump back: a page of its own, as it stops being code while written */
++__attribute__((naked, used, aligned(16384))) static void
++trampoline(void)
++{
++	__asm__(".space 16384\n");
++}
++static void
++patch_image(void)
++{
++	static bool done;
++	uint32_t *at = (uint32_t *)((uintptr_t)dlsym(RTLD_DEFAULT, "VTPixelRotationSessionRotateImage") & 0x0000007fffffffffULL), *tr = (uint32_t *)((uintptr_t)trampoline & 0x0000007fffffffffULL);
++	uint64_t to = (uint64_t)n_image, back;
++	vm_size_t pg = vm_page_size;
++
++	if (done || at == NULL) {
++		return;
++	}
++	done = true;
++	for (int i = 0; i < 4; i++) {      /* only what may be moved: no branch, no adr, no literal */
++		uint32_t w = at[i];
++		if (((w & 0x1c000000) == 0x14000000 && (w & 0xfffff01f) != 0xd503201f) || (w & 0x1f000000) == 0x10000000 || (w & 0x3b000000) == 0x18000000) {
++			say("rotate image: not patched, instruction %d is %08x", i, w);
++			return;
++		}
++	}
++	vm_address_t a = (vm_address_t)at & ~(pg - 1), b = (vm_address_t)tr & ~(pg - 1);
++	if (vm_protect(mach_task_self(), b, pg, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != 0) {
++		say("rotate image: no trampoline");
++		return;
++	}
++	memcpy(tr, at, 16);
++	back = (uint64_t)(at + 4);
++	tr[4] = 0x58000050, tr[5] = 0xd61f0200;
++	memcpy(tr + 6, &back, 8);
++	vm_protect(mach_task_self(), b, pg, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
++	sys_icache_invalidate(tr, 32);
++	o_image = (image_fn)(void *)tr;
++	if (vm_protect(mach_task_self(), a, ((vm_address_t)at + 15 - a) / pg * pg + pg, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != 0) {
++		say("rotate image: cannot be patched");
++		return;
++	}
++	memcpy(at + 2, &to, 8);
++	at[1] = 0xd61f0200, at[0] = 0x58000050;
++	vm_protect(mach_task_self(), a, ((vm_address_t)at + 15 - a) / pg * pg + pg, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
++	sys_icache_invalidate(at, 16);
++	say("rotate image: VideoToolbox's own watched");
++}
 +void
 +scioncam_rotate(void)
 +{
@@ -3714,6 +3813,7 @@ index 00000000..bd2760f3
 +	Class k = objc_getClass("BWPixelBufferTransferRenderer");
 +	Method m = k != Nil ? class_getInstanceMethod(k, sel_registerName("doPixelRotationTransferWithSession:sourceBuffer:sourceRect:destinationBuffer:destinationRect:blackFillUnalignedEdges:")) : NULL;
 +	pthread_mutex_lock(&lock);
++	if (k != Nil) patch_image();
 +	if (o_rotate == NULL && m != NULL && method_getNumberOfArguments(m) == 8) {
 +		o_rotate = (rotate_fn)method_getImplementation(m);
 +		method_setImplementation(m, (IMP)n_rotate);
@@ -3949,10 +4049,10 @@ index 00000000..948cd9ac
 +lowmem=1 mfc=5 sbgl=0 sbmtl=1 ui31=1 sweetfb_lh=1702 wifi_pcie=6 brcmfmac=8 sbshot=0 sta_rejoin=3 sweetwdog=60 stargpu_mv=950 cam_s9=7 cam_s9_rear=1 cam_s9_tele=1 ufsroot=USERDATA sweetsurfdim=16777216 sweetfb_align=1 backlight=1 fb_pacing=1 pd_off=0 mif_dark=0 amp=3 ufsmulti=1 ufswait=1 bank2_mb=4056 sweetpanic=1 usb_msc=1
 diff --git a/tools/ios27/fullroot/steps.d/99-zs9plus.sh b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
 new file mode 100755
-index 00000000..07377f39
+index 00000000..c2b9b840
 --- /dev/null
 +++ b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,112 @@
 +#!/bin/bash
 +# 99-zs9plus.sh ROOT [undo] : what the Galaxy S9+ port adds to the root: its libraries, looksmgr (resolution, Liquid Glass, transparency,
 +# motion) as a built-in application, four channels for the microphone, Bluetooth that can be switched off, and the shared cache's small changes. Runs last.
@@ -4020,6 +4120,7 @@ index 00000000..07377f39
 +	    h.write(out); h.truncate()
 +	E
 +}
++CAMERA=System/Library/PrivateFrameworks/CMCapture.framework/N104/AVCaptureSession.plist
 +FLAGS=private/var/preferences/FeatureFlags/Domain
 +swapped() { echo "$1 $3 $2"; }
 +feature_inputs() { feature_have_sdk || feature_die "no Xcode with the iPhoneOS SDK: set DEVELOPER_DIR"; }
@@ -4046,12 +4147,16 @@ index 00000000..07377f39
 +		"$([[ $NOGLASS == 1 ]] && echo false || echo true)" > "$R/$FLAGS/SwiftUI.plist"
 +	for l in private/var/db/noglass "$FLAGS/SwiftUI.plist"; do chmod 0644 "$R/$l"; own 501:0 "$R/$l"; done   # looksmgr writes both
 +	words $VA $VAW; words $BT $BT1; words $BT $BT2
++	python3 "$S9/camera-formats.py" "$R/$CAMERA"
++	bash "$S9/live-text-model.sh" "$R"
 +	python3 "$S9/cache-patches.py" "$c"
 +	feature_say "done: screen $SIZE, looksmgr in /Applications"
 +}
 +feature_undo() {
 +	local l
 +	python3 "$S9/cache-patches.py" "$(cache_dir)" --undo
++	python3 "$S9/camera-formats.py" "$R/$CAMERA" --undo
++	bash "$S9/live-text-model.sh" "$R" undo
 +	words $VA $(swapped $VAW); words $BT $(swapped $BT1); words $BT $(swapped $BT2)
 +	feature_uninject /usr/lib/v.dylib; feature_uninject /usr/lib/o.dylib
 +	for l in $LIBS; do rm -f "$R/usr/lib/$l.dylib"; done
@@ -4753,10 +4858,10 @@ index 00000000..b93c0ccf
 +(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib ng.dylib qo.dylib nq.dylib s9sb.dylib kb.dylib usbdropd looksmgr.ipa)
 diff --git a/tools/ios27/s9plus/cache-patches.py b/tools/ios27/s9plus/cache-patches.py
 new file mode 100755
-index 00000000..3ad6b350
+index 00000000..a819a33e
 --- /dev/null
 +++ b/tools/ios27/s9plus/cache-patches.py
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,47 @@
 +#!/usr/bin/env python3
 +"""cache-patches.py CACHE_DIR [--check | --undo] : single-instruction changes in the iOS 27.2.1 (24B156) shared cache, in place.
 +Every word is compared with the one expected first; if any differs nothing at all is written."""
@@ -4768,6 +4873,8 @@ index 00000000..3ad6b350
 +  ('zoom-soft','.11',0x5d72c68,0x350010a0,0xd503201f),
 +  # UIImage(resource:): a picture that isn't in the app's catalog is nothing, not a trap (Journal)
 +  ('image-soft','.01',0x5ef8030,0xb4000394,0xd503201f),
++  # TextRecognition: its networks always run on the processors (Apple's own way, computeDeviceType 1), not on the GPU or a Neural Engine (see live-text-model.sh)
++  ('ocr-cpu','.23',0x637d49c,0x540000c1,0xd503201f),
 +  # SpringBoardHome: icons and widgets are not taken down at every page change
 +  ('icons-keep','.17',0x5a230f8,0xb40000e0,0xd503201f),
 +  # SpringBoardHome sweepsSecondHand: NO, the Clock icon ticks once a second (as in Low Power Mode) and the Home rests
@@ -4802,6 +4909,38 @@ index 00000000..3ad6b350
 +for f,off,put,name in todo:
 +    with open(f,'r+b') as h: h.seek(off); h.write(put.to_bytes(4,'little'))
 +    print(f'{name}: written')
+diff --git a/tools/ios27/s9plus/camera-formats.py b/tools/ios27/s9plus/camera-formats.py
+new file mode 100755
+index 00000000..418eece4
+--- /dev/null
++++ b/tools/ios27/s9plus/camera-formats.py
+@@ -0,0 +1,26 @@
++#!/usr/bin/env python3
++"""camera-formats.py PLIST [--undo] : CMCapture's N104/AVCaptureSession.plist, changed in place; Apple's file is kept beside it as PLIST.apple.
++The video formats (1080p, 720p and the small 4:3 ones) go on the two stream formats the S9+'s cameras offer. The plist names streams behind a
++front-end scaler that this phone does not have, so every preset but Photo and 4K was missing: an app asking for High, 1080p, 720p or 640x480 got none."""
++import os, plistlib, shutil, sys
++args = [a for a in sys.argv[1:] if a != '--undo']
++if len(args) != 1: raise SystemExit(__doc__)
++path = args[0]; kept = path + '.apple'
++if '--undo' in sys.argv:
++    if os.path.exists(kept): os.replace(kept, path)
++    raise SystemExit(0)
++if not os.path.exists(kept): shutil.copy2(path, kept)
++raw = open(kept, 'rb').read(); d = plistlib.loads(raw); n = 0
++WIDE = ('1080p30', '720p30', '540p30', '540p60'); FOUR = ('1024x768', '640x480', '480x360', '352x288', '192x144')
++for device in d['AVCaptureDevices']:
++    stream = {'Back Camera': 'Video-60', 'Front Camera': 'Video-30'}.get(device.get('uniqueName'))
++    if not stream: continue
++    multi = device['MultiStream']
++    for name, f in multi['AVCaptureDeviceFormats'].items():
++        to = stream if name in WIDE else 'Photo' if name in FOUR else None
++        if to is None: continue
++        if to not in multi['FigCaptureStreamFormats']: raise SystemExit(f'{path}: no stream format {to}: another build of iOS?')
++        f['CaptureStreamFormat'] = to; f['MaxFrameRateOverride'] = 30; n += 1
++with open(path, 'r+b') as h:            # in place: owner and mode stay
++    h.write(plistlib.dumps(d, fmt=plistlib.FMT_BINARY if raw[:6] == b'bplist' else plistlib.FMT_XML)); h.truncate()
++print(f'camera formats: {n} changed')
 diff --git a/tools/ios27/s9plus/enc_init.c b/tools/ios27/s9plus/enc_init.c
 new file mode 100644
 index 00000000..a2b932ef
@@ -4861,10 +5000,10 @@ index 00000000..8c2b84ce
 +__attribute__((used, section("__DATA,__interpose"))) static struct { P a, b; } I[] = { { (P)mine, (P)pthread_create } };
 diff --git a/tools/ios27/s9plus/kb.m b/tools/ios27/s9plus/kb.m
 new file mode 100644
-index 00000000..c66de508
+index 00000000..1d76bd30
 --- /dev/null
 +++ b/tools/ios27/s9plus/kb.m
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,155 @@
 +// kb.dylib: the keyboard of every app, quicker to come up. Its paddings (iPhone model, safe area, mode) are asked for dozens of times per layout and each time the keyboard's window is looked for from scratch: a fifth of the time to open it.
 +// Kept for the keyboard, window, size, safe area and orientation they were worked out for, and for no longer than one turn of the run loop.
 +#import <UIKit/UIKit.h>
@@ -4996,7 +5135,12 @@ index 00000000..c66de508
 +	[nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;nt=ne;drop("hiding");want=nil;}];
 +	[nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;drop("background");}];
 +}
++// Magnifier asks for 12-megapixel pictures; the S9's sensor mode gives 1504x1128, and blowing each one up and turning it (for a 90x90 thumbnail) held four cores: 1080p instead, 30 pictures a second against 24 at half the cost
++static void (*o_preset)(id,SEL,NSString*);
++static void n_preset(id s,SEL c,NSString *p){o_preset(s,c,[p isEqual:@"AVCaptureSessionPresetPhoto"]?@"AVCaptureSessionPreset1920x1080":p);}
++static void magnifier(void){if(strcmp(getprogname(),"Magnifier"))return;Class k=objc_getClass("AVCaptureSession");Method m=k?class_getInstanceMethod(k,sel_registerName("setSessionPreset:")):NULL;if(m)o_preset=(void*)method_setImplementation(m,(IMP)n_preset);}
 +__attribute__((constructor)) static void start(void){
++	magnifier();
 +	dispatch_async(dispatch_get_main_queue(),^{behind();});
 +	KB=objc_getClass("UIKeyboard");dispatch_async(dispatch_get_main_queue(),^{@autoreleasepool{quick();}});
 +	if(access("/private/var/db/kb.off",0)==0)return;
@@ -5015,6 +5159,31 @@ index 00000000..c66de508
 +	});
 +	CFRunLoopAddObserver(CFRunLoopGetMain(),r,kCFRunLoopCommonModes);
 +}
+diff --git a/tools/ios27/s9plus/live-text-model.sh b/tools/ios27/s9plus/live-text-model.sh
+new file mode 100755
+index 00000000..48af5cbb
+--- /dev/null
++++ b/tools/ios27/s9plus/live-text-model.sh
+@@ -0,0 +1,19 @@
++#!/bin/bash
++# live-text-model.sh ROOT [undo] : the text detector's network with weights a processor can run, for Live Text and every app that reads text.
++# The root's own copy holds them only for the Neural Engine, which this phone does not have. The iOS 27.2 simulator that Xcode installs on
++# your Mac has them in full: this copies that one folder from there. It is Apple's file, so it is not in this repository and must not be shared.
++set -euo pipefail
++R=${1:?usage: live-text-model.sh ROOT [undo]}; M=System/Library/PrivateFrameworks/TextRecognition.framework/cr_td_model_v3_eir.mlmodelc.bundle
++D=$R/$M
++if [[ ${2:-} == undo ]]; then [[ ! -d $D.apple ]] || { rm -rf "$D"; mv "$D.apple" "$D"; }; exit 0; fi
++[[ -d $D ]] || { echo "live text: no $M on the root: another build of iOS?" >&2; exit 1; }
++[[ ! -f $D/model.espresso.weights ]] || { echo "live text: already so"; exit 0; }
++SRC=
++while IFS= read -r b; do
++	s="$b/Contents/Resources/RuntimeRoot/$M"
++	[[ -f $s/model.espresso.weights && -f $s/model.espresso.net ]] && SRC=$s
++done < <(xcrun simctl runtime list -v 2>/dev/null | sed -n 's/^ *Bundle Path: //p' | grep '/iOS 27\.2\.simruntime$')
++[[ -n $SRC ]] || { echo "live text: left as it is: no iOS 27.2 simulator on this Mac (xcodebuild -downloadPlatform iOS). Reading text in pictures will not work"; exit 0; }
++mv "$D" "$D.apple"; cp -R "$SRC" "$D"; chmod -R u=rwX,go=rX "$D"
++[[ $EUID != 0 ]] || chown -R 0:0 "$D"
++echo "live text: detector taken from the simulator"
 diff --git a/tools/ios27/s9plus/looksmgr/Icon@2x.png b/tools/ios27/s9plus/looksmgr/Icon@2x.png
 new file mode 100644
 index 0000000000000000000000000000000000000000..d2de85eb55dae1697b15193730d77d33169a099a
@@ -8798,6 +8967,208 @@ index db2cfcb8..d306c30f 100644
  		orientation_changed(o);
  	}
  }
+diff --git a/tools/mesa/air/air_private.h b/tools/mesa/air/air_private.h
+index c955b589..67ee27fa 100644
+--- a/tools/mesa/air/air_private.h
++++ b/tools/mesa/air/air_private.h
+@@ -212,6 +212,8 @@ struct air_ctx {
+     * `ret`s that have filled it: a second one must return the same pointers.
+     */
+    struct air_val **ret_ptrs;
++   /* a member that is a struct or an array of numbers (a matrix): one out-parameter per number, in order */
++   nir_deref_instr ***ret_trees;
+    unsigned ret_ptrs_set;
+ 
+    /* What each module global resolves to, decided once (plan_globals) and
+diff --git a/tools/mesa/air/air_to_nir.c b/tools/mesa/air/air_to_nir.c
+index fb218006..0772d57d 100644
+--- a/tools/mesa/air/air_to_nir.c
++++ b/tools/mesa/air/air_to_nir.c
+@@ -616,6 +616,65 @@ ret_member_is_number(const struct air_type *m)
+    return sc->kind == AIR_TYPE_INT || air_type_is_float(sc);
+ }
+ 
++/* The numbers inside a returned struct's member that is itself a struct or an
++ * array of nothing but numbers (a matrix): how many, and their types. 0 for a
++ * member that is a number already, or that holds anything else.
++ */
++#define AIR_MAX_RET_LEAVES 64
++
++static bool
++ret_tree_walk(const struct air_type *t, const struct air_type **out, unsigned *n)
++{
++   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
++      unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members
++                                                  : (unsigned)MIN2(t->count, UINT_MAX);
++      for (unsigned i = 0; i < count; i++)
++         if (!ret_tree_walk(t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, out, n))
++            return false;
++      return true;
++   }
++   if (!ret_member_is_number(t) || *n >= AIR_MAX_RET_LEAVES)
++      return false;
++   if (out)
++      out[*n] = t;
++   (*n)++;
++   return true;
++}
++
++static unsigned
++ret_member_tree(const struct air_type *t, const struct air_type **out)
++{
++   unsigned n = 0;
++   if (!t || (t->kind != AIR_TYPE_STRUCT && t->kind != AIR_TYPE_ARRAY))
++      return 0;
++   return ret_tree_walk(t, out, &n) ? n : 0;
++}
++
++/* store the numbers of V, in the order ret_tree_walk names them; what nothing wrote stays undefined */
++static bool
++ret_tree_store(struct air_ctx *c, const struct air_type *t, const struct air_val *v,
++               nir_deref_instr **to, unsigned *k)
++{
++   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
++      unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
++      if (v && v->kind != AIR_VAL_AGG)
++         return air_error(c, "instruction: a returned struct's member is not the aggregate "
++                             "its type says");
++      for (unsigned i = 0; i < count; i++)
++         if (!ret_tree_store(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
++                             v && i < v->num_elems ? v->elems[i] : NULL, to, k))
++            return false;
++      return true;
++   }
++   nir_deref_instr *d = to[(*k)++];
++   if (!v)
++      return true;
++   if (v->kind != AIR_VAL_SSA)
++      return air_error(c, "instruction: a number inside a returned struct's member is not one");
++   nir_store_deref(&c->b, d, v->def, nir_component_mask(v->def->num_components));
++   return true;
++}
++
+ static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
+ 
+ struct air_val *
+@@ -4126,6 +4185,13 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
+             c->ret_ptrs[i] = v->elems[i];
+             continue;
+          }
++         if (c->ret_trees && c->ret_trees[i]) {
++            unsigned k = 0;
++            if (!ret_tree_store(c, c->fn->fn_type->elem->members[i], v->elems[i],
++                                c->ret_trees[i], &k))
++               return false;
++            continue;
++         }
+          if (!c->ret_fields[i] || !v->elems[i])
+             continue;
+          if (v->elems[i]->kind != AIR_VAL_SSA)
+@@ -4758,7 +4824,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    unsigned nret = 0;
+    if (ret_struct) {
+       for (unsigned i = 0; i < rt->num_members; i++)
+-         nret += ret_member_is_number(rt->members[i]);
++         nret += ret_member_is_number(rt->members[i]) ? 1 : ret_member_tree(rt->members[i], NULL);
+    } else if (has_ret) {
+       nret = 1;
+    }
+@@ -4798,6 +4864,15 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    const struct glsl_type *ret_glsl = NULL;
+    if (ret_struct) {
+       for (unsigned i = 0; i < rt->num_members; i++) {
++         const struct air_type *tl[AIR_MAX_RET_LEAVES];
++         unsigned nt = ret_member_tree(rt->members[i], tl);
++         for (unsigned k = 0; k < nt; k++)
++            fn->params[idx++] = (nir_parameter){
++               .num_components = 1, .bit_size = 32,
++               .is_return = true,
++               .mode = nir_var_function_temp,
++               .type = param_glsl_type(c, tl[k]),
++            };
+          if (!ret_member_is_number(rt->members[i]))
+             continue;
+          fn->params[idx++] = (nir_parameter){
+@@ -4864,6 +4939,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    nir_deref_instr *saved_ret = c->ret_deref;
+    nir_deref_instr **saved_ret_fields = c->ret_fields;
+    unsigned saved_num_ret_fields = c->num_ret_fields;
++   nir_deref_instr ***saved_ret_trees = c->ret_trees;
+    struct air_val **saved_ret_ptrs = c->ret_ptrs;
+    unsigned saved_ret_ptrs_set = c->ret_ptrs_set;
+    /* a constant of the caller is a def of the caller's impl, so the place
+@@ -4885,6 +4961,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    c->const_cursor = nir_before_impl(c->b.impl);
+    c->ret_deref = NULL;
+    c->ret_fields = NULL;
++   c->ret_trees = NULL;
+    c->num_ret_fields = 0;
+    c->ret_ptrs = ret_ptrs ? rzalloc_array(c->mem_ctx, struct air_val *,
+                                            MAX2(rt0->num_members, 1)) : NULL;
+@@ -4902,8 +4979,18 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+       c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *,
+                                     MAX2(rt->num_members, 1));
+       c->num_ret_fields = rt->num_members;
++      c->ret_trees = rzalloc_array(c->mem_ctx, nir_deref_instr **,
++                                   MAX2(rt->num_members, 1));
+       unsigned p = 0;
+       for (unsigned i = 0; i < rt->num_members; i++) {
++         const struct air_type *tl[AIR_MAX_RET_LEAVES];
++         unsigned nt = ret_member_tree(rt->members[i], tl);
++         if (nt)
++            c->ret_trees[i] = rzalloc_array(c->mem_ctx, nir_deref_instr *, nt);
++         for (unsigned k = 0; k < nt; k++)
++            c->ret_trees[i][k] =
++               nir_build_deref_cast(&c->b, nir_load_param(&c->b, p++),
++                                    nir_var_function_temp, param_glsl_type(c, tl[k]), 0);
+          if (!ret_member_is_number(rt->members[i]))
+             continue;
+          c->ret_fields[i] =
+@@ -5002,6 +5089,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    c->ret_deref = saved_ret;
+    c->ret_fields = saved_ret_fields;
+    c->num_ret_fields = saved_num_ret_fields;
++   c->ret_trees = saved_ret_trees;
+    if (ret_ptrs_out)
+       *ret_ptrs_out = c->ret_ptrs;
+    c->ret_ptrs = saved_ret_ptrs;
+@@ -5187,10 +5275,22 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
+     */
+    nir_variable **fields = ret_struct ?
+       rzalloc_array(c->mem_ctx, nir_variable *, MAX2(rt->num_members, 1)) : NULL;
++   nir_variable ***trees = ret_struct ?
++      rzalloc_array(c->mem_ctx, nir_variable **, MAX2(rt->num_members, 1)) : NULL;
+    nir_call_instr *call = nir_call_instr_create(c->nir, fn);
+    unsigned idx = 0;
+    if (ret_struct) {
+       for (unsigned i = 0; i < rt->num_members; i++) {
++         const struct air_type *tl[AIR_MAX_RET_LEAVES];
++         unsigned nt = ret_member_tree(rt->members[i], tl);
++         if (nt)
++            trees[i] = rzalloc_array(c->mem_ctx, nir_variable *, nt);
++         for (unsigned k = 0; k < nt; k++) {
++            trees[i][k] = nir_local_variable_create(c->b.impl, param_glsl_type(c, tl[k]),
++                                                    "callret");
++            call->params[idx++] =
++               nir_src_for_ssa(&nir_build_deref_var(&c->b, trees[i][k])->def);
++         }
+          if (!ret_member_is_number(rt->members[i]))
+             continue;
+          fields[i] = nir_local_variable_create(c->b.impl,
+@@ -5255,6 +5355,13 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
+       for (unsigned i = 0; i < rt->num_members; i++) {
+          if (fields[i]) {
+             agg->elems[i] = air_val_ssa(c, nir_load_var(&c->b, fields[i]));
++         } else if (trees[i]) {
++            nir_def *lv[AIR_MAX_RET_LEAVES];
++            unsigned nt = ret_member_tree(rt->members[i], NULL), used = 0;
++            for (unsigned k = 0; k < nt; k++)
++               lv[k] = nir_load_var(&c->b, trees[i][k]);
++            if (!(agg->elems[i] = val_from_leaves(c, rt->members[i], lv, &used)))
++               return false;
+          } else if (ret_ptrs && ret_ptrs[i]) {
+             /* a pointer the callee returned: its resolution, rebuilt here
+              * (ret_ptrs in air_private.h). Only what is the same thing on this
 diff --git a/userland/src/audio_plugin.c b/userland/src/audio_plugin.c
 index abdaced0..3d1657ab 100644
 --- a/userland/src/audio_plugin.c

@@ -6,6 +6,7 @@ This repository contains no Apple software, Samsung firmware or device data. Thi
 | --- | --- | --- |
 | iPhone 11 restore image, iOS 27.2.1 (24B156) | Apple's servers | the system, and the iPhone 11 device tree |
 | Kernel Debug Kit 26.5 (25F71), Xcode | Apple's developer downloads | building the kernel and libraries |
+| iOS 27.2 simulator | Xcode downloads it: `xcodebuild -downloadPlatform iOS` | optional: one network of Live Text, which the restore image holds only for the Neural Engine. `tools/ios27/s9plus/live-text-model.sh` copies it |
 | BOOT partition | your phone | header and device-tree block of the boot image |
 | Wi-Fi, Bluetooth, sensor, video, audio and GPS firmware | downloaded by the build, or your phone | the drivers |
 | Camera sensor tables | downloaded by the kernel build | the cameras |

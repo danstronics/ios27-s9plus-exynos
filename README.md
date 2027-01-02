@@ -19,6 +19,7 @@ Tested on one phone, with builds up to 2 January 2027.
 | Safari | Works. JavaScript scores 4.76 in Speedometer 3.1 (it was 1.78) |
 | Sound, microphone | Work |
 | Camera | Photos work. Video records at 720p, H.264, through the phone's hardware encoder |
+| Reading text in pictures | Works on the processors, slowly: 2 to 7 s for a picture. Needs one file from the iOS simulator on your Mac |
 | Video playback | Hardware decoding, used by YouTube in Safari |
 | Apps | 47 Apple apps opened one by one. IPA files install, and Remove App deletes them |
 | Files over USB | The phone asks "Charge only" or "Transfer files". With the second, a computer sees a 512 MB disk. An IPA copied to it can be installed |
@@ -66,7 +67,7 @@ An app on the Home screen with:
 
 ## Known problems
 
-- Magnifier shows a black picture.
+- Magnifier uses a lot of CPU (about two and a half cores) and was only tried in a dark room.
 - Signing in to iCloud does not work: Apple's server refuses the phone. This project does not try to get around that.
 - Calls and mobile data do not work. GPS does not work.
 - Double tap to wake does not use the proximity sensor, so the screen can turn on in a pocket.
