@@ -20,7 +20,7 @@ Tested on one phone, with builds up to 2 January 2027.
 | Safari | Works. JavaScript scores 4.76 in Speedometer 3.1 (it was 1.78) |
 | Sound, microphone | Work |
 | Camera | Photos work. Video records at 720p, H.264, through the phone's hardware encoder |
-| Reading text in pictures | Works on the processors, slowly: 2 to 7 s for a picture. Needs one file from the iOS simulator on your Mac |
+| Reading text in pictures | Works on the processors, slowly: 2 to 7 s for a picture. Text in an open photo can be selected and copied. Needs one file from the iOS simulator on your Mac |
 | Video playback | Hardware decoding, used by YouTube in Safari |
 | Apps | 47 Apple apps opened one by one. IPA files install, and Remove App deletes them |
 | Notifications | Banners and the notification list work, tested with local notifications. Push notifications from the internet do not work yet |

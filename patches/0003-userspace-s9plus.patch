@@ -4858,10 +4858,10 @@ index 00000000..b93c0ccf
 +(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib ng.dylib qo.dylib nq.dylib s9sb.dylib kb.dylib usbdropd looksmgr.ipa)
 diff --git a/tools/ios27/s9plus/cache-patches.py b/tools/ios27/s9plus/cache-patches.py
 new file mode 100755
-index 00000000..a819a33e
+index 00000000..508f37ef
 --- /dev/null
 +++ b/tools/ios27/s9plus/cache-patches.py
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,53 @@
 +#!/usr/bin/env python3
 +"""cache-patches.py CACHE_DIR [--check | --undo] : single-instruction changes in the iOS 27.2.1 (24B156) shared cache, in place.
 +Every word is compared with the one expected first; if any differs nothing at all is written."""
@@ -4875,6 +4875,12 @@ index 00000000..a819a33e
 +  ('image-soft','.01',0x5ef8030,0xb4000394,0xd503201f),
 +  # TextRecognition: its networks always run on the processors (Apple's own way, computeDeviceType 1), not on the GPU or a Neural Engine (see live-text-model.sh)
 +  ('ocr-cpu','.23',0x637d49c,0x540000c1,0xd503201f),
++  # VisionKitCore: text in pictures is offered without a Neural Engine (ocr-cpu reads it on the processors)
++  ('live-text','.21',0x3fada4,0x54000281,0xd503201f),
++  # PhotosUIPrivate: an open picture is analysed even without visual search, so that Photos shows its text button
++  ('photos-text','.11',0x1065758,0x39000113,0x52800029),
++  ('photos-text','.11',0x106575c,0x0a140269,0x39000109),
++  ('photos-text','.11',0x1065768,0x39000d09,0x39000d1f),
 +  # SpringBoardHome: icons and widgets are not taken down at every page change
 +  ('icons-keep','.17',0x5a230f8,0xb40000e0,0xd503201f),
 +  # SpringBoardHome sweepsSecondHand: NO, the Clock icon ticks once a second (as in Low Power Mode) and the Home rests
