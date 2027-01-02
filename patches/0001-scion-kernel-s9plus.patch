@@ -5186,7 +5186,7 @@ index 00000000..b1f1deca
 + printf("STARLTE MFC: vstage error=%d left=%d bytes=%u\n",e,left,(unsigned)sizeof(video_lib));
 +}
 diff --git a/tools/ios27/s9/make-boot-image.sh b/tools/ios27/s9/make-boot-image.sh
-index be2d0170..cc7952d3 100755
+index be2d0170..e617f407 100755
 --- a/tools/ios27/s9/make-boot-image.sh
 +++ b/tools/ios27/s9/make-boot-image.sh
 @@ -2,6 +2,7 @@
@@ -5258,10 +5258,15 @@ index be2d0170..cc7952d3 100755
  "$PY" "$T27/adt-extra-ram.py" "$W/base.adt" "$W/ram.adt"
  if [ -n "$SHUB_FILES" ]; then
  	"$PY" "$T27/adt-firmware.py" "$W/ram.adt" "$W/fw.adt" $SHUB_FILES | sed 's/^/make-boot-image: \/scion-firmware: /'
-@@ -201,6 +231,10 @@ fi
+@@ -200,7 +230,14 @@ fi
+ 	$([ "$RECORD" = none ] || printf -- '--record %s' "$RECORD")
  # the haptics' /product/haptics (MobileGestalt DeviceSupportsClosedLoopHaptics), copied from the donor, only when this line
  # asks the kernel for /dev/hakios-haptic (haptics=1, or 2 a dry run): tools/ios27/haptics/adt-haptics-node.py, docs/ios27/HAPTICS.md
- "$PY" "$T27/haptics/adt-haptics-node.py" "$W/starlte.adt" "$W/starlte.adt" --donor "$DONOR" --line "$LINE" --kernel "$KERNEL"
+-"$PY" "$T27/haptics/adt-haptics-node.py" "$W/starlte.adt" "$W/starlte.adt" --donor "$DONOR" --line "$LINE" --kernel "$KERNEL"
++# star2lte: its kernel drives the motor unless the line has haptics=0, so the node is there unless it has
++HAPTICS_NODE=auto
++if [ "$BOARD" = star2lte ]; then case " $LINE " in *" haptics=0 "*) ;; *) HAPTICS_NODE=yes ;; esac; fi
++"$PY" "$T27/haptics/adt-haptics-node.py" "$W/starlte.adt" "$W/starlte.adt" --donor "$DONOR" --line "$LINE" --kernel "$KERNEL" --when "$HAPTICS_NODE"
 +# The BCM4361 controller and wifid both look for this node on the S9+.
 +if [[ $BOARD == star2lte && " $LINE " == *" wifi_pcie=6 "* && " $LINE " == *" brcmfmac=8 "* ]]; then
 +    "$PY" "$T27/wifi/adt-wlan-node.py" "$W/starlte.adt" "$W/starlte.adt"
@@ -7079,7 +7084,7 @@ index 43307db..869f228 100644
  		long v[4] = { 0, 0, 0, 10 };
  		const char *p = arg + 5;
 diff --git a/drivers/input/ssp/hakios.ssp_samples.c b/drivers/input/ssp/hakios.ssp_samples.c
-index 91e446c..9a82c5f 100644
+index 91e446c2..344953ad 100644
 --- a/drivers/input/ssp/hakios.ssp_samples.c
 +++ b/drivers/input/ssp/hakios.ssp_samples.c
 @@ -154,6 +154,9 @@ int q_readers;
@@ -7102,3 +7107,23 @@ index 91e446c..9a82c5f 100644
  		return true;
  	case SSP_PROXIMITY:
  		o->type = HAKIOS_SENSOR_PROXIMITY;
+@@ -206,6 +212,19 @@ convert(const struct shub_sample *s, struct hakios_sensor_sample *o)
+ 	}
+ }
+ 
++/* the proximity sensor's last word: something is near. The hub sends it on a change only; none yet: not near */
++bool hakios_ssp_near(void);
++bool
++hakios_ssp_near(void)
++{
++	bool near;
++
++	lck_mtx_lock(&shub_lock);
++	near = last[SSP_PROXIMITY].count != 0 && last[SSP_PROXIMITY].data[0] == 1;
++	lck_mtx_unlock(&shub_lock);
++	return near;
++}
++
+ /*
+  * A consumer inside the kernel: `tap` is called on the hub's thread with every sample that is also queued for
+  * /dev/hakios-sensors, readers or not. One consumer; the ios-27 tree's HID services take the accelerometer and the

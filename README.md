@@ -13,7 +13,8 @@ Tested on one phone, with builds up to 2 January 2027.
 | Area | State |
 | --- | --- |
 | Graphics | Metal on the Mali-G72. Liquid Glass works, and is off by default because the phone is smoother without it |
-| Touch | Works, including double tap to wake |
+| Touch | Works, including double tap to wake. With the proximity sensor covered, the screen stays off |
+| Vibration | The motor runs with system sounds and with long presses. How it feels has not been judged |
 | Auto-brightness | Works with the phone's light sensor |
 | Wi-Fi | Works |
 | Safari | Works. JavaScript scores 4.76 in Speedometer 3.1 (it was 1.78) |
@@ -70,7 +71,6 @@ An app on the Home screen with:
 - Magnifier uses a lot of CPU (about two and a half cores) and was only tried in a dark room.
 - Signing in to iCloud does not work: Apple's server refuses the phone. This project does not try to get around that.
 - Calls and mobile data do not work. GPS does not work.
-- Double tap to wake does not use the proximity sensor, so the screen can turn on in a pocket.
 - Rotation and landscape need more testing.
 - Hardware video encoding has not been tried in a video call or a screen recording.
 - Apps that use Metal argument buffers lose some effects. Weather has no animated sky or particles.

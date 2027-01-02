@@ -128,6 +128,22 @@ index 6cb8662..129c991 100644
  		buf_seterror(bp, error);
  	}
  	buf_biodone(bp);
+diff --git a/bsd/dev/starlte_haptic.c b/bsd/dev/starlte_haptic.c
+index 84a7a41..103ab01 100644
+--- a/bsd/dev/starlte_haptic.c
++++ b/bsd/dev/starlte_haptic.c
+@@ -470,7 +470,10 @@ starlte_haptic_init(void)
+ 	thread_t thread;
+ 	int major;
+ 
+-	if (!PE_parse_boot_argn("haptics", &v, sizeof(v)) || (v != 1 && v != 2)) {
++	if (!PE_parse_boot_argn("haptics", &v, sizeof(v))) {
++		v = 1;
++	}
++	if (v != 1 && v != 2) {
+ 		return;
+ 	}
+ 	mode = boot_mode = (int)v;
 diff --git a/bsd/dev/starlte_smp.c b/bsd/dev/starlte_smp.c
 index 49d090f..c955405 100644
 --- a/bsd/dev/starlte_smp.c
@@ -155,10 +171,32 @@ index 49d090f..c955405 100644
 +SYSCTL_INT(_kern_hakios, OID_AUTO, eof_zero, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_eof_zero, 0, "");
 +SYSCTL_UINT(_kern_hakios, OID_AUTO, eof_zeroed, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_eof_zeroed, 0, "");
 diff --git a/bsd/dev/starlte_touch.c b/bsd/dev/starlte_touch.c
-index 2b538c8..c3e8ed3 100644
+index 2b538c8..7a7b0df 100644
 --- a/bsd/dev/starlte_touch.c
 +++ b/bsd/dev/starlte_touch.c
-@@ -1019,3 +1019,21 @@ starlte_touch_probe(void)
+@@ -363,6 +363,10 @@ st_release_all(void)
+ static int st_dt2w = 1;
+ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_INT(_kern_hakios, OID_AUTO, dt2w, CTLFLAG_RW | CTLFLAG_LOCKED, &st_dt2w, 0, "double tap wakes the screen");
++static int st_dt2w_near = -1;
++SYSCTL_INT(_kern_hakios, OID_AUTO, dt2w_near, CTLFLAG_RW | CTLFLAG_LOCKED, &st_dt2w_near, 0,
++    "double tap: -1 not while the proximity sensor says near; 0, 1: as if it said far, near");
++extern bool hakios_ssp_near(void);
+ static uint64_t dt_down, dt_up;         /* the finger's coming down; the first tap's end, 0: none yet */
+ static int dt_x, dt_y, dt_ux, dt_uy;
+ static bool dt_bad;
+@@ -416,7 +420,9 @@ dt_event(int tid, unsigned state, int x, int y)
+ 			dt_uy = y;
+ 		} else {
+ 			dt_up = 0;
+-			if (starlte_display_is_off()) {
++			if (st_dt2w_near < 0 ? hakios_ssp_near() : st_dt2w_near != 0) {
++				printf("STARLTE TOUCH: a double tap, and something near: left dark\n");
++			} else if (starlte_display_is_off()) {
+ 				printf("STARLTE TOUCH: a double tap: the screen on\n");
+ 				sweet_hid_key(3, 1);
+ 				st_msleep(40);
+@@ -1019,3 +1025,21 @@ starlte_touch_probe(void)
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_STARLTE */
@@ -181,7 +219,7 @@ index 2b538c8..c3e8ed3 100644
 +extern uint64_t sweet_hid_finger;
 +SYSCTL_QUAD(_kern_hakios, OID_AUTO, finger, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_hid_finger, "the last touch event");
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 604d137..87bb371 100644
+index 604d137..56783a1 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -6912,6 +6912,49 @@ sweet_exec_inject_init(void)
@@ -336,6 +374,22 @@ index 2305a73..643f53f 100644
  	__atomic_store_n(&sweet_hid_touch_at, mach_absolute_time(), __ATOMIC_RELAXED);
  	sweet_fb_trace_event('I', (down != 0 ? 1000000u : 0u) + (uint32_t)(y < 0 ? 0 : y));      /* (the frame trace: the finger) */
  	if (gSweetTouch) {
+diff --git a/iokit/Kernel/arm/hid/SweetHaptics.cpp b/iokit/Kernel/arm/hid/SweetHaptics.cpp
+index b9be4fd..f42a505 100644
+--- a/iokit/Kernel/arm/hid/SweetHaptics.cpp
++++ b/iokit/Kernel/arm/hid/SweetHaptics.cpp
+@@ -30,7 +30,10 @@ AHSFirmwareReadyNotifier::start(IOService *provider)
+ {
+ 	uint32_t haptics = 0;
+ 
+-	if (!PE_parse_boot_argn("haptics", &haptics, sizeof(haptics)) || (haptics != 1 && haptics != 2)) {
++	if (!PE_parse_boot_argn("haptics", &haptics, sizeof(haptics))) {
++		haptics = 1;
++	}
++	if (haptics != 1 && haptics != 2) {
+ 		return false;
+ 	}
+ 	if (!IOService::start(provider)) {
 diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
 index 466c4ca..555c30e 100644
 --- a/osfmk/arm/caches.c

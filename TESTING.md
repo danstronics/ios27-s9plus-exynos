@@ -99,3 +99,15 @@
 - **Camera apps get the 1080p, 720p and 640 × 480 presets.** Only Photo and 4K were offered before.
 - **Magnifier** asks for 1080p instead of 12-megapixel pictures: the camera service went from 415% to about 230% of a core, and the picture from 24 to 30 frames a second. Its Capture button no longer crashes the app. The phone lay in the dark, so the picture itself was not judged.
 - The changed `99-zs9plus.sh` step was not run on a whole root. Its two new scripts were run and undone on copies.
+
+## Added on 2 January 2027, late evening
+
+- **The phone vibrates.** Scion's driver for the S9 motor is now on unless the boot line has `haptics=0`, and the boot image tells iOS that the phone has a motor. Samsung's device tree for the S9+ names the same PWM channel and boost pin the driver uses. System sounds and a long press on the Home screen ran the motor, according to the driver's own count, with no error on the bus. Nobody has yet reported how it feels. The driver limits strength to 60% of Samsung's maximum and stops any run after 0.5 s.
+  - On a phone that already ran without this, delete iOS's saved answers once and restart: `/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`. iOS makes the file again.
+- **The first sound after a start is heard.** Without a motor, the first system sound that also vibrates waited for one without end. It stayed silent, and the audio service then used up to half a core for three minutes. After two restarts with the charging cable in, the audio service was idle within two minutes.
+- **Double tap to wake respects the proximity sensor.** With the sensor's answer set to "near" by hand, two taps left the screen off; with the real sensor uncovered they woke it. A real pocket or hand was not tried.
+- Scrolling did not get slower with the motor on. Mean time per frame: Home 18.2 ms, App Library 16.8, Settings 17.3, App Store 16.8, Safari 17.7, Photos 18.3, Maps 17.2, Notes 17.5, Calendar 17.5, Weather 29.8, Music 18.9, Files 16.7, Messages 16.7.
+- The app test ran for 25 minutes: 31 rounds, no app crash and no restarted process. Seven of those rounds do not count, because the USB question covered the screen.
+- **The USB question no longer comes back by itself.** The computer had set the link up again, and the phone took that for an unplugged cable. The answer is now kept until the port loses power. After a forced link restart the phone did not ask again. Pulling the cable out and putting it back was not tried with this change.
+- The App Store's catalogue loads again. Apple's server had refused it for part of the day, after too many requests from the tests.
+- The kernel compiles from these patches. That exact build was not installed.

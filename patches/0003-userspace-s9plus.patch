@@ -8250,10 +8250,10 @@ index 00000000..4dcba50f
 +#endif /* _USBDROP_SHARE_H_ */
 diff --git a/tools/ios27/s9plus/usbdrop/usbdropd.c b/tools/ios27/s9plus/usbdrop/usbdropd.c
 new file mode 100644
-index 00000000..df557c88
+index 00000000..eb387ff2
 --- /dev/null
 +++ b/tools/ios27/s9plus/usbdrop/usbdropd.c
-@@ -0,0 +1,615 @@
+@@ -0,0 +1,626 @@
 +/* SPDX-License-Identifier: MIT-0 */
 +/*
 + * usbdropd: files over the USB cable, as on an Android phone. When a computer has configured the phone's USB port, the phone
@@ -8278,7 +8278,8 @@ index 00000000..df557c88
 +#define TICK_MS         300
 +#define QUIET_MS        2000            /* no write for so long: the computer is through with a file */
 +#define RETRY_MS        10000           /* what could not be brought over is tried again after so long */
-+#define GONE_MS         3000            /* the port unconfigured for so long: unplugged, and no mere bus reset */
++#define GONE_MS         3000            /* the port unconfigured for so long, and no power on it: unplugged, and no mere bus reset */
++#define GONE_POWER_MS   60000           /* the same with power on it: the computer set the link up anew (seen to take 20 s), or a charger took its place */
 +
 +/* CoreFoundation's alerts: in iOS's CoreFoundation, but the SDK's header keeps them for the Mac (as in phone/ios/phone_ask.c) */
 +typedef struct __CFUserNotification *alert_t;
@@ -8356,6 +8357,13 @@ index 00000000..df557c88
 +	size_t len = sizeof(state) - 1;
 +
 +	return sysctlbyname("kern.hakios.usb.state", state, &len, NULL, 0) == 0 && strcmp(state, "configured") == 0;
++}
++
++/* whether the port gets no power: the charger's word (looked at every 5 s); without its driver, unknown: taken as none */
++static bool
++no_power(void)
++{
++	return number("kern.hakios.chg_mode") == 0 || number("kern.hakios.chg_type") == 0;
 +}
 +
 +/* ---- the volume, through the kernel ---- */
@@ -8696,8 +8704,8 @@ index 00000000..df557c88
 +	return strncmp(m, "off", 3) == 0 ? 1 : strncmp(m, "always", 6) == 0 ? 2 : 0;
 +}
 +
-+/* what was answered for this cable: a daemon started again while the cable is in does not ask again. The cable is known by this start of
-+ * the phone and the number of bus resets so far */
++/* what was answered for this cable: a daemon started again while the cable is in does not ask again. The answer is forgotten when the
++ * cable goes (main()), and with the phone's next start; a bus reset does not count: a computer makes one whenever it likes */
 +#define ANSWERED        "/private/var/db/usbdrop.answered"
 +
 +static void
@@ -8707,7 +8715,7 @@ index 00000000..df557c88
 +	size_t n = sizeof(boot) - 1;
 +
 +	(void)sysctlbyname("kern.bootsessionuuid", boot, &n, NULL, 0);
-+	snprintf(s, cap, "%s %llu", boot, (unsigned long long)number("kern.hakios.usb.resets"));
++	snprintf(s, cap, "%s", boot);
 +}
 +
 +static void
@@ -8797,6 +8805,9 @@ index 00000000..df557c88
 +		CFOptionFlags flags = 0;
 +
 +		if (configured()) {
++			if (plugged && open_now && now - seen_at > 500 && number("kern.hakios.usb_msc_media") == 0) {
++				(void)set("kern.hakios.usb_msc_media", 1);      /* the link set up anew under an open disk */
++			}
 +			seen_at = now;
 +			if (!plugged) {
 +				plugged = true;
@@ -8811,7 +8822,7 @@ index 00000000..df557c88
 +				alert_close(question);
 +				question = NULL;
 +			}
-+		} else if (plugged && now - seen_at > GONE_MS) {
++		} else if (plugged && now - seen_at > GONE_MS && (no_power() || now - seen_at > GONE_POWER_MS)) {
 +			say("unplugged");
 +			answered(0);
 +			plugged = false;
