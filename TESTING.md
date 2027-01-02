@@ -58,4 +58,17 @@
 - **The disk driver copies straight to a request's pages.** Files read and written the old and the new way had the same checksums. `kern.hakios.ufs_direct=0` turns this off.
 - **Liquid Glass is off by default.** The system's own switch does it for the apps, and `ng.dylib` for SpringBoard.
 - About 10 minutes of the app test, 10 rounds: no app crashed and SpringBoard did not restart.
+
+## Added on 2 January 2027, midday
+
+- **Things move as soon as they are touched.** SpringBoard and the apps need 0.3 to 0.8 s of CPU time before their own animation starts. The window server is a separate process, so it can already move a ready picture in that time.
+  - *Opening an app* (`qo.m`): the app's last picture grows out of the icon 4 to 9 ms after the tap is recognised. Before, nothing moved for about 300 ms.
+  - *Notification shade* (`nq.m`): its last picture follows the finger from the first frame; a small thread reads the finger from the kernel (`kern.hakios.finger`). The real shade replaces it when both are at the same place. Short pulls that go back, quick flicks and pulls over an app were checked frame by frame. The clock in the picture can be a few minutes old for about half a second.
+  - *Keyboard* (`kb.m`): a picture of the same keyboard slides up 7 to 30 ms after the field is tapped, and the real one is ready after about 370 ms instead of 790 to 1030 ms. It is not active in Safari and Photos. Keys touched while only the picture is there are ignored.
+  - Turn them off with empty files: `/private/var/db/qo.off`, `nq.off`, `ko.off`.
+- **The apps used most are started asleep after a restart**, one at a time from 40 s on, as long as memory allows. From the tap to the end of SpringBoard's own transition: about 0.6 s for Phone, Safari and Messages when they were started this way, 0.8 to 1.3 s when they were not running. One run each. `/private/var/db/prewarm.off` turns this off.
+- **New pages of code no longer empty the instruction cache of all eight cores**, unless the page held code before. In the first minutes after a start that was 188,207 pages against 361 full clears. The effect on speed was not measured on its own. `kern.hakios.icache_skip=0` turns this off. The idea comes from UniXNU.
+- **The wallpaper extension is no longer killed after running for a while.** Half-precision instructions, which the big cores do not have, could be sent to a small core only four times for each place in a program. The limit now counts only repeats within 20 ms.
+- Gestures on this build, mean time per frame: Control Centre opens at 16.7 ms and closes at 16.7, the shade opens at 19.3 (one pause of about 45 ms when the real one is drawn for the first time) and closes at 16.8, apps open at 18.7 and close at 16.7.
+- The app test ran nine rounds on the kernel before the last one, and nine more on the last one. No app crashed and no process restarted.
 - The kernel compiles from these patches and the public sources. That exact build was not installed on the phone, and the changed `99-zs9plus.sh` step was not run on a whole root: its libraries were built, and its change to the list of services was made and undone on a copy.

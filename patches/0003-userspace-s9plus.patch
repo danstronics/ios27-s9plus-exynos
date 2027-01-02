@@ -2414,7 +2414,7 @@ index 00000000..bcac9291
 +lowmem=1 mfc=5 sbgl=0 sbmtl=1 ui31=1 sweetfb_lh=1702 wifi_pcie=6 brcmfmac=8 sbshot=0 sta_rejoin=3 sweetwdog=60 stargpu_mv=950 cam_s9=7 cam_s9_rear=1 cam_s9_tele=1 ufsroot=USERDATA sweetsurfdim=16777216 sweetfb_align=1 backlight=1 fb_pacing=1 pd_off=0 mif_dark=0 amp=3 ufsmulti=1 ufswait=1 bank2_mb=4056 sweetpanic=1
 diff --git a/tools/ios27/fullroot/steps.d/99-zs9plus.sh b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
 new file mode 100755
-index 00000000..6f7e66d4
+index 00000000..8b1feb72
 --- /dev/null
 +++ b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
 @@ -0,0 +1,100 @@
@@ -2433,7 +2433,7 @@ index 00000000..6f7e66d4
 +feature_setup 99-zs9plus S9PLUS
 +S9=$FEATURE_SK/tools/ios27/s9plus
 +SIZE=${S9PLUS_SCREEN:-828 1702}
-+LIBS="o o27 v mfc27 enc ng s9sb kb"
++LIBS="o o27 v mfc27 enc ng qo nq s9sb kb"
 +NOGLASS=${S9PLUS_NOGLASS:-1}
 +VA=Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio
 +
@@ -3165,16 +3165,18 @@ index 439d7115..de21c10a 100755
  pull() { # pull PARTITION OUT : copy a partition to the Mac and compare SHA-256
 diff --git a/tools/ios27/s9plus/build.sh b/tools/ios27/s9plus/build.sh
 new file mode 100755
-index 00000000..60922aa0
+index 00000000..25bd4cae
 --- /dev/null
 +++ b/tools/ios27/s9plus/build.sh
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,37 @@
 +#!/bin/bash
 +# tools/ios27/s9plus/build.sh OUT: the S9+'s own libraries and looksmgr, built with the builder's Xcode (DEVELOPER_DIR) into OUT.
 +#   o.dylib     backboardd: the GPU driver's two threads at the compositor's priority; loads o27.dylib
 +#   o27.dylib   backboardd: the orientation from the accelerometer (tools/ios27/sensors/orientation.c)
 +#   v.dylib     videocodecd: shown pictures stay held long enough; loads mfc27.dylib (decoder) and enc.dylib (encoder)
 +#   ng.dylib    SpringBoard without Liquid Glass (loaded by s9sb.dylib; acts only while /private/var/db/noglass holds 1)
++#   qo.dylib    SpringBoard (loaded by s9sb.dylib): an app opens at once, from its last picture (off: /private/var/db/qo.off); the apps used most are started asleep after a boot (off: /private/var/db/prewarm.off)
++#   nq.dylib    SpringBoard (loaded by s9sb.dylib): the notification shade follows the finger at once (off: /private/var/db/nq.off)
 +#   s9sb.dylib  SpringBoard; kb.dylib  apps with a keyboard (both inserted by the kernel itself)
 +#   looksmgr.app and looksmgr.ipa
 +set -euo pipefail
@@ -3193,13 +3195,17 @@ index 00000000..60922aa0
 +# shellcheck disable=SC2086
 +lib ng -fobjc-arc -w $APPLE "$H/ng.m"
 +# shellcheck disable=SC2086
++lib qo -fobjc-arc -w $APPLE "$H/qo.m"
++# shellcheck disable=SC2086
++lib nq -fobjc-arc -w $APPLE "$H/nq.m"
++# shellcheck disable=SC2086
 +lib kb -fobjc-arc -w $APPLE "$H/kb.m"
 +A=$O/looksmgr.app; rm -rf "$A" "$O/Payload" "$O/looksmgr.ipa"; mkdir -p "$A"
 +cp "$H/looksmgr/Info.plist" "$H"/looksmgr/Icon@*.png "$A/"
 +cc -fobjc-arc -framework UIKit -framework Foundation -o "$A/looksmgr" "$H/looksmgr/main.m"
 +codesign -f -s - --pagesize 4096 --entitlements "$H/looksmgr/ent.plist" "$A" 2>/dev/null
 +mkdir "$O/Payload"; cp -R "$A" "$O/Payload/"; (cd "$O" && COPYFILE_DISABLE=1 zip -qrX looksmgr.ipa Payload); rm -rf "$O/Payload"
-+(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib ng.dylib s9sb.dylib kb.dylib looksmgr.ipa)
++(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib ng.dylib qo.dylib nq.dylib s9sb.dylib kb.dylib looksmgr.ipa)
 diff --git a/tools/ios27/s9plus/cache-patches.py b/tools/ios27/s9plus/cache-patches.py
 new file mode 100755
 index 00000000..3ad6b350
@@ -3310,10 +3316,10 @@ index 00000000..8c2b84ce
 +__attribute__((used, section("__DATA,__interpose"))) static struct { P a, b; } I[] = { { (P)mine, (P)pthread_create } };
 diff --git a/tools/ios27/s9plus/kb.m b/tools/ios27/s9plus/kb.m
 new file mode 100644
-index 00000000..797acd4c
+index 00000000..a8ad53a8
 --- /dev/null
 +++ b/tools/ios27/s9plus/kb.m
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,129 @@
 +// kb.dylib: the keyboard of every app, quicker to come up. Its paddings (iPhone model, safe area, mode) are asked for dozens of times per layout and each time the keyboard's window is looked for from scratch: a fifth of the time to open it.
 +// Kept for the keyboard, window, size, safe area and orientation they were worked out for, and for no longer than one turn of the run loop.
 +#import <UIKit/UIKit.h>
@@ -3353,8 +3359,80 @@ index 00000000..797acd4c
 +static void n_move(UIView *v,SEL c){o_move(v,c);if(v.window)v.backgroundColor=[UIColor colorWithDynamicProvider:^UIColor*(UITraitCollection *t){return t.userInterfaceStyle==UIUserInterfaceStyleDark?[UIColor colorWithWhite:.11 alpha:1]:[UIColor colorWithRed:.82 green:.83 blue:.86 alpha:1];}];}
 +static void behind(void){BOOL(*f)(void)=dlsym(RTLD_DEFAULT,"_UISolariumEnabled");Class k=objc_getClass("_UIRemoteKeyboardPlaceholderView");if(!f||!k||f())return;
 +	SEL s=@selector(didMoveToWindow);Method m=class_getInstanceMethod(k,s);o_move=(void*)method_getImplementation(m);if(!class_addMethod(k,s,(IMP)n_move,method_getTypeEncoding(m)))method_setImplementation(m,(IMP)n_move);}
++/* THE KEYBOARD AT ONCE. An app works about half a second on its main thread before its keyboard starts to move, each time. The picture of the same keyboard, taken the last time, is sent up by the compositor as soon as the field
++   is touched; the real one is put in its place, without an animation of its own, when it is ready. The suggestions bar is another program's and is never in the picture: no text of the user's. */
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <sys/mman.h>
++#include <notify.h>
++#define OB(o,x) ((id(*)(id,SEL))objc_msgSend)(o,sel_registerName(x))
++#define PICS @"/private/var/mobile/Library/Caches/kbpics"
++static FILE *lg;static double T0;
++#define LG(...) do{if(lg){fprintf(lg,"%.1f ",(CACurrentMediaTime()-T0)*1e3);fprintf(lg,__VA_ARGS__);fputc('\n',lg);}}while(0)
++static BOOL up;static UIWindow *pw;static CALayer *pl;static unsigned pg;static NSString *want;static NSMutableDictionary *mem;
++static UIColor *plain(UITraitCollection *t){return t.userInterfaceStyle==UIUserInterfaceStyleDark?[UIColor colorWithWhite:.11 alpha:1]:[UIColor colorWithRed:.82 green:.83 blue:.86 alpha:1];}
++static long num(id o,const char *n){SEL s=sel_registerName(n);return [o respondsToSelector:s]?((NSInteger(*)(id,SEL))objc_msgSend)(o,s):0;}
++static BOOL yes(id o,const char *n){SEL s=sel_registerName(n);return [o respondsToSelector:s]?((BOOL(*)(id,SEL))objc_msgSend)(o,s):NO;}
++static NSString *name(UIResponder *r,UIWindow *w){
++	id t=r;if([r respondsToSelector:sel_registerName("textInputTraits")]){id x=OB(r,"textInputTraits");if(x)t=x;}
++	long ap=num(t,"keyboardAppearance");long st=ap==1?2:ap==2?1:w.traitCollection.userInterfaceStyle;BOOL has=[r respondsToSelector:@selector(hasText)]&&[(id)r hasText];long rk=num(t,"returnKeyType");
++	id md=[UITextInputMode activeInputModes].firstObject;NSString *id_=[md respondsToSelector:sel_registerName("identifier")]?OB(md,"identifier"):@"";
++	NSMutableString *n=[NSMutableString stringWithFormat:@"%.0f-%ld-%ld-%ld-%d-%d-%ld-%d-%@",w.bounds.size.width,num(t,"keyboardType"),rk,st,yes(t,"isSecureTextEntry"),!has&&num(t,"autocapitalizationType")!=0,num(t,"autocorrectionType"),!has&&yes(t,"enablesReturnKeyAutomatically"),id_];
++	for(NSUInteger i=0;i<n.length;i++){unichar c=[n characterAtIndex:i];if(!(c<128&&(isalnum(c)||c=='-'||c=='_')))[n replaceCharactersInRange:(NSRange){i,1} withString:@"_"];}
++	return n;}
++typedef struct{uint32_t magic,w,h,row;double scale;}Head;
++static void unmap(void *i,const void *d,size_t n){CFRelease(i);}
++static CGImageRef image(NSString *n,CGSize *z){static CGImageRef last;static CGSize lz;static NSString *ln;if(last&&[ln isEqualToString:n]){*z=lz;return CGImageRetain(last);}
++	NSString *f=[PICS stringByAppendingFormat:@"/%@",n];NSData *d=mem[n];if(!d){d=[NSData dataWithContentsOfFile:f options:NSDataReadingMappedAlways error:nil];if(!d)d=[NSData dataWithContentsOfFile:[NSTemporaryDirectory() stringByAppendingPathComponent:n] options:NSDataReadingMappedAlways error:nil];if(d)mem[n]=d;}
++	if(d.length<sizeof(Head))return 0;Head h;memcpy(&h,d.bytes,sizeof h);if(h.magic!=0x6b627031||h.w>4000||h.h>4000||h.row<h.w*4||d.length<sizeof h+(size_t)h.row*h.h)return 0;
++	CGDataProviderRef p=CGDataProviderCreateWithData((void*)CFBridgingRetain(d),(char*)d.bytes+sizeof h,(size_t)h.row*h.h,unmap);CGColorSpaceRef c=CGColorSpaceCreateDeviceRGB();
++	CGImageRef i=CGImageCreate(h.w,h.h,8,32,h.row,c,kCGImageAlphaNoneSkipFirst|kCGBitmapByteOrder32Little,p,0,false,kCGRenderingIntentDefault);CGColorSpaceRelease(c);CGDataProviderRelease(p);*z=lz=(CGSize){h.w/h.scale,h.h/h.scale};if(i){CGImageRelease(last);last=CGImageRetain(i);ln=n;}return i;}
++/* a finger on the picture does not reach what is under it */
++@interface S9KeyboardPicture:UIWindow @end
++@implementation S9KeyboardPicture
++-(UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e{return pl&&CGRectContainsPoint(pl.frame,p)?self:nil;}
++-(BOOL)canBecomeKeyWindow{return NO;}
++-(BOOL)_canAffectStatusBarAppearance{return NO;}
++@end
++static void drop(const char *why){if(!pl)return;LG("picture away: %s",why);pg++;[pl removeFromSuperlayer];pl=nil;pw.hidden=YES;pw=nil;}
++static BOOL raise_(UIResponder *r){
++	if(up||pl||!r||![r conformsToProtocol:@protocol(UIKeyInput)]||r.inputView||![r respondsToSelector:@selector(keyboardType)]||yes(KB,"isInHardwareKeyboardMode"))return NO;
++	UIWindow *w=[r isKindOfClass:UIView.class]?((UIView*)r).window:nil;UIWindowScene *sc=w.windowScene;if(!sc||sc.activationState==UISceneActivationStateBackground)return NO;
++	want=name(r,w);CGSize z={0,0};CGImageRef i=image(want,&z);if(!i){LG("no picture %s",want.UTF8String);return NO;}LG("image");
++	CGSize b=w.screen.bounds.size;if(fabs(b.width-z.width)>1||fabs(w.bounds.size.height-b.height)>1){CGImageRelease(i);return NO;}
++	pw=[[S9KeyboardPicture alloc]initWithWindowScene:sc];pw.backgroundColor=nil;pw.windowLevel=UIWindowLevelAlert-1;
++	pl=[CALayer layer];[CATransaction begin];[CATransaction setDisableActions:YES];pl.contents=(__bridge id)i;CGImageRelease(i);pl.contentsScale=w.screen.scale;pl.bounds=(CGRect){0,0,z};pl.position=(CGPoint){b.width/2,b.height-z.height/2};[pw.layer addSublayer:pl];pw.hidden=NO;
++	CASpringAnimation *a=[CASpringAnimation animationWithKeyPath:@"position.y"];a.fromValue=@(b.height+z.height/2);a.toValue=@(pl.position.y);double f=2*M_PI/.3;a.mass=1;a.stiffness=f*f;a.damping=2*f;a.duration=a.settlingDuration;[pl addAnimation:a forKey:@"y"];
++	[CATransaction commit];[CATransaction flush];unsigned g=++pg;
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==pg)drop("time");});LG("picture up");return YES;}
++static void *o_rl;static void n_rl(id s,SEL c,id r,BOOL f,BOOL b){LG("reload for %s, becoming %d",r?object_getClassName(r):"nothing",b);if(b&&r)@try{raise_(r);}@catch(NSException *e){LG("%s",e.reason.UTF8String);}((void(*)(id,SEL,id,BOOL,BOOL))o_rl)(s,c,r,f,b);LG("reloaded");}
++static void (*o_si)(id,SEL,id,id);static void n_si(id s,SEL c,id v,id a){if(pl){id k=objc_getClass("UIInputViewAnimationStyle");id x=[k respondsToSelector:sel_registerName("animationStyleImmediate")]?OB(k,"animationStyleImmediate"):nil;if(x)a=x;}LG("set input views, %s",a?[a description].UTF8String:"-");o_si(s,c,v,a);LG("set");}
++static UIView *host(UIView *v){if(object_getClass(v)==objc_getClass("UIInputSetHostView"))return v;for(UIView *x in v.subviews){UIView *h=host(x);if(h)return h;}return nil;}
++static void keep(NSString *n){CGSize q;CGImageRef have=image(n,&q);if(have){CGImageRelease(have);return;}
++	UIWindow *w=nil;for(UIWindow *x in ((id(*)(id,SEL,BOOL,BOOL))objc_msgSend)(UIWindow.class,sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"),YES,NO))if([x isKindOfClass:objc_getClass("UIRemoteKeyboardWindow")])w=x;
++	UIView *h=w?host(w):nil;CGSize z=h.bounds.size;double sc=w.screen.scale;LG("keep %s: window %d host %.0fx%.0f",n.UTF8String,w!=nil,z.width,z.height);if(!h||z.width<w.screen.bounds.size.width-1||z.height<150||z.height>w.screen.bounds.size.height*.6)return;
++	UIView *kv=nil;for(UIView *x in h.subviews)if([x isKindOfClass:objc_getClass("_UIKBCompatInputView")])kv=x;if(!kv)return;CGFloat top=kv.frame.origin.y;
++	/* the keys are blended with what is behind them, which is another window's: the plain colour goes in here for the time of the picture */
++	double t=CACurrentMediaTime();UIColor *bg=[plain(h.traitCollection) resolvedColorWithTraitCollection:h.traitCollection];UIView *under=[[UIView alloc]initWithFrame:(CGRect){0,0,z}];under.backgroundColor=bg;[UIView performWithoutAnimation:^{[h insertSubview:under atIndex:0];}];
++	size_t W=lround(z.width*sc),H=lround(z.height*sc),row=(W*4+63)&~63ul;NSMutableData *d=[NSMutableData dataWithLength:sizeof(Head)+row*H];Head hd={0x6b627031,(uint32_t)W,(uint32_t)H,(uint32_t)row,sc};memcpy(d.mutableBytes,&hd,sizeof hd);
++	CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();CGContextRef c=CGBitmapContextCreate((char*)d.mutableBytes+sizeof hd,W,H,8,row,cs,kCGImageAlphaPremultipliedFirst|kCGBitmapByteOrder32Little);CGColorSpaceRelease(cs);if(!c){[under removeFromSuperview];return;}
++	CGContextTranslateCTM(c,0,H);CGContextScaleCTM(c,sc,-sc);UIGraphicsPushContext(c);[bg setFill];UIRectFill((CGRect){0,0,z});BOOL ok=[h drawViewHierarchyInRect:(CGRect){0,0,z} afterScreenUpdates:YES];{uint32_t *o=(uint32_t*)((char*)d.mutableBytes+sizeof hd);size_t T=lround(top*sc);uint32_t v=o[(T+2)*row/4+4];for(size_t y=0;y<T;y++)for(size_t x=0;x<W;x++)o[y*row/4+x]=v;}UIGraphicsPopContext();CGContextRelease(c);
++	[UIView performWithoutAnimation:^{[under removeFromSuperview];}];LG("kept %s %zux%zu ok %d, bar %.0f, %.1f ms",n.UTF8String,W,H,ok,top,(CACurrentMediaTime()-t)*1e3);if(!ok)return;
++	mem[n]=d;dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{mkdir(PICS.UTF8String,0777);chmod(PICS.UTF8String,0777);if(![d writeToFile:[PICS stringByAppendingFormat:@"/%@",n] atomically:YES])[d writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:n] atomically:YES];});}
++static void quick(void){
++	if(access("/private/var/db/ko.off",0)==0||!UIApplication.sharedApplication||[NSBundle.mainBundle.bundlePath hasSuffix:@".appex"])return;
++	T0=CACurrentMediaTime();if(access("/private/var/db/ko.log",0)==0){lg=fopen([NSTemporaryDirectory() stringByAppendingPathComponent:@"ko.log"].fileSystemRepresentation,"a");if(lg)setvbuf(lg,0,_IOLBF,0);}mem=[NSMutableDictionary new];
++	Class k=objc_getClass("UIKeyboardSceneDelegate");Method a=class_getInstanceMethod(k,sel_registerName("_reloadInputViewsForResponder:force:fromBecomeFirstResponder:")),b=class_getInstanceMethod(k,sel_registerName("setKeyWindowSceneInputViews:animationStyle:"));if(!a||!b){LG("methods %p %p",a,b);return;}
++	LG("%s | %s",method_getTypeEncoding(a),method_getTypeEncoding(b));o_rl=(void*)method_setImplementation(a,(IMP)n_rl);o_si=(void*)method_setImplementation(b,(IMP)n_si);
++	NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
++	[nc addObserverForName:UIKeyboardWillShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=YES;LG("will show");}];
++	[nc addObserverForName:UIKeyboardDidShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=YES;LG("did show");unsigned g=pg;NSString *m=want;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.12*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==pg)drop("the real one");if(up&&m&&m==want){keep(m);}});}];
++	[nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;drop("hiding");want=nil;}];
++	[nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;drop("background");}];
++}
 +__attribute__((constructor)) static void start(void){
 +	dispatch_async(dispatch_get_main_queue(),^{behind();});
++	KB=objc_getClass("UIKeyboard");dispatch_async(dispatch_get_main_queue(),^{@autoreleasepool{quick();}});
 +	if(access("/private/var/db/kb.off",0)==0)return;
 +	Class k=objc_getClass("UIKeyboardImpl");KB=objc_getClass("UIKeyboard");if(!k||!KB||!class_getClassMethod(KB,sel_registerName("activeKeyboard")))return;
 +	const char *n[2]={"deviceSpecificPaddingForInterfaceOrientation:inputMode:","deviceSpecificStaticHitBufferForInterfaceOrientation:inputMode:"};IMP f[2]={(IMP)n0,(IMP)n1};int got=0;
@@ -3958,9 +4036,155 @@ index 00000000..96e9f696
 +	/* launchd starts SpringBoard with the glass flag on; asking UIKit here, before the display server answers, hung it for 15 s and killed it at every boot */
 +	const char*e=getenv("FEATUREFLAGS_ENABLED");int on=e&&strstr(e,"Solarium");
 +	dispatch_async(dispatch_get_main_queue(),^{if(!on)uikit_glass();install();});}
+diff --git a/tools/ios27/s9plus/nq.m b/tools/ios27/s9plus/nq.m
+new file mode 100644
+index 00000000..f41288a3
+--- /dev/null
++++ b/tools/ios27/s9plus/nq.m
+@@ -0,0 +1,42 @@
++// nq: the notification shade follows the finger at once. SpringBoard needs about 300 ms of its main thread before the real one moves; until then a thread of its own moves the shade's last picture (kern.hakios.finger).
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++#import <objc/message.h>
++#include <sys/sysctl.h>
++#include <pthread.h>
++#include <unistd.h>
++#include <stdio.h>
++#define NS_(x) sel_registerName(x)
++static FILE *nl;
++#define NG(...) do{if(nl){fprintf(nl,"%.1f ",CACurrentMediaTime()*1e3);fprintf(nl,__VA_ARGS__);fputc('\n',nl);}}while(0)
++static UIWindow *nwin;static UIView *npic;static CALayer *nclip;static volatile int nrun;static BOOL nbusy;static double noff;static volatile double ncur;static BOOL nback;static volatile int ngoal;
++static uint64_t finger(void){static int mib[4];static size_t ml;if(!ml){ml=4;if(sysctlnametomib("kern.hakios.finger",mib,&ml)){ml=0;return 0;}}uint64_t v=0;size_t n=sizeof v;return sysctl(mib,(u_int)ml,&v,&n,0,0)?0:v;}
++static void nhook(const char *k,const char *n,void *f,void *o){Class c=objc_getClass(k);Method m=c?class_getInstanceMethod(c,NS_(n)):0;if(!m){NG("no %s %s",k,n);return;}*(IMP*)o=method_getImplementation(m);if(!class_addMethod(c,NS_(n),(IMP)f,method_getTypeEncoding(m)))method_setImplementation(class_getInstanceMethod(c,NS_(n)),(IMP)f);}
++static void nplace(double y,double h){[CATransaction begin];[CATransaction setDisableActions:YES];CGPoint p=nclip.position;p.y=MIN(0,y-h);ncur=p.y;nclip.position=p;[CATransaction commit];[CATransaction flush];}
++/* the thread: one place a refresh; when the finger leaves, on with its speed */
++@interface S9ShadeTick:NSObject{@public double h,sc,py,pt,v,y;BOOL up;}@end
++@implementation S9ShadeTick
++-(void)tick:(CADisplayLink*)l{if(!nrun){[l invalidate];CFRunLoopStop(CFRunLoopGetCurrent());return;}double t=CACurrentMediaTime();
++	if(!up){uint64_t f=finger();y=(f&0xffff)*sc;if(py>=0&&t>pt){double nv=(y-py)/(t-pt);v=v*.5+nv*.5;}py=y;pt=t;if(!(f>>31&1))up=YES;}
++	else{if(ngoal<0)ngoal=y+v*.25>h*.5;double to=ngoal?h:0,d=to-y,w=2*M_PI/.38,a=w*w*d-2*w*v,dt=t-pt;if(dt>.034)dt=.034;v+=a*dt;y+=v*dt;pt=t;if(fabs(d)<.3&&fabs(v)<5)y=to;}
++	if(y+noff-h!=ncur)nplace(y+noff,h);}
++@end
++static void *nfollow(void *u){pthread_setname_np("nq follow");@autoreleasepool{S9ShadeTick *k=[S9ShadeTick new];k->h=*(double*)u;k->sc=*((double*)u+1);k->py=-1;free(u);
++	CADisplayLink *l=[CADisplayLink displayLinkWithTarget:k selector:@selector(tick:)];[l addToRunLoop:NSRunLoop.currentRunLoop forMode:NSRunLoopCommonModes];CFRunLoopRun();}return 0;}
++static void naway(const char *why,double fade){if(!nbusy)return;nbusy=NO;NG("away: %s",why);UIWindow *w=nwin;[UIView animateWithDuration:fade delay:0 options:UIViewAnimationOptionAllowUserInteraction|UIViewAnimationOptionBeginFromCurrentState animations:^{w.alpha=0;} completion:^(BOOL d){if(!nbusy){nrun=0;w.hidden=YES;}}];}
++static BOOL nshow(UIView *v){CGSize z=UIScreen.mainScreen.bounds.size;if(!npic||nbusy||z.width>z.height||!finger()||!v.window.windowScene)return NO;
++	if(!nwin){nwin=[[UIWindow alloc]initWithWindowScene:v.window.windowScene];nwin.userInteractionEnabled=NO;nwin.backgroundColor=nil;nwin.rootViewController=[UIViewController new];nwin.rootViewController.view.hidden=YES;nclip=[CALayer layer];nclip.masksToBounds=YES;nclip.anchorPoint=(CGPoint){0,0};[nwin.layer addSublayer:nclip];}
++	[CATransaction begin];[CATransaction setDisableActions:YES];nrun=0;ngoal=-1;nwin.windowLevel=v.window.windowLevel+1;nwin.alpha=1;nclip.bounds=(CGRect){0,0,z};nclip.sublayers=nil;[nclip addSublayer:npic.layer];npic.layer.position=(CGPoint){z.width/2,z.height/2};
++	double sc=z.height/2960.;double *u=malloc(16);u[0]=z.height;u[1]=sc;nbusy=YES;nplace((finger()&0xffff)*sc+noff,z.height);nwin.hidden=NO;[CATransaction commit];[CATransaction flush];nrun=1;pthread_t th;pthread_attr_t at;pthread_attr_init(&at);pthread_attr_set_qos_class_np(&at,QOS_CLASS_USER_INTERACTIVE,0);pthread_create(&th,&at,nfollow,u);pthread_attr_destroy(&at);pthread_detach(th);return YES;}
++static void ntake(const char *why){if(nbusy)return;CGSize z=UIScreen.mainScreen.bounds.size;if(z.width>z.height)return;double t=CACurrentMediaTime();UIView *p=[UIScreen.mainScreen snapshotViewAfterScreenUpdates:NO];if(p){npic=p;}NG("picture (%s) %s %.1f ms",why,p?"taken":"none",(CACurrentMediaTime()-t)*1e3);}
++static BOOL noffq(void){return access("/private/var/db/nq.off",0)==0;}
++static void(*o_pb)(UIViewController*,SEL,id);static void n_pb(UIViewController *s,SEL c,id g){NG("gesture began, finger %llu",finger()&0xffff);BOOL y=NO;if(!noffq())@try{y=nshow(s.view);}@catch(NSException *e){NG("show: %s",e.reason.UTF8String);}
++	o_pb(s,c,g);NG("began done%s",y?", picture up":"");if(y){nback=YES;dispatch_after(dispatch_time(0,1200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{naway("time",.12);});}}
++static void(*o_db)(id,SEL,id);static void n_db(id s,SEL c,id g){if(!noffq())ntake("leaving");o_db(s,c,g);}
++/* at the same place, and time enough for the compositor to have drawn the real one (its first frame takes it about 100 ms) */
++static double nreal;static void nmatch(void){dispatch_after(dispatch_time(0,160*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(!nbusy)return;if(fabs(nreal-ncur)<5)naway("real one there",.1);else nback=YES;});}
++/* SpringBoard's own decision, once it has caught up with the finger */
++static void(*o_cm)(id,SEL,BOOL,BOOL);static void n_cm(id s,SEL c,BOOL a,BOOL an){NG("commits to %d, guessed %d",a,ngoal);if(nbusy){ngoal=a;if(!a)dispatch_after(dispatch_time(0,260*NSEC_PER_MSEC),dispatch_get_main_queue(),^{naway("taken back",.05);});}o_cm(s,c,a,an);}
++static int nlog;static void(*o_ps)(id,SEL,CGRect,BOOL);static void n_ps(id s,SEL c,CGRect f,BOOL p){o_ps(s,c,f,p);if(nbusy&&nback&&p){nreal=f.origin.y;if(f.origin.y>5-f.size.height&&fabs(nreal-ncur)<5){nback=NO;nmatch();}}if(nlog&&p)NG("real y %.1f h %.1f finger %.1f",f.origin.y,f.size.height,(finger()&0xffff)*UIScreen.mainScreen.bounds.size.height/2960.);}
++__attribute__((constructor)) static void nstart(void){nl=fopen("/private/var/local/oslog/nq.log","a");if(nl)setvbuf(nl,0,_IOLBF,0);nlog=access("/private/var/db/nq.log",0)==0;
++	dispatch_async(dispatch_get_main_queue(),^{const char *k="SBCoverSheetSlidingViewController";nhook(k,"_presentGestureBeganWithGestureRecognizer:",n_pb,&o_pb);nhook(k,"_dismissGestureBeganWithGestureRecognizer:",n_db,&o_db);nhook(k,"_positionSubviewsForContentFrame:forPresentationValue:",n_ps,&o_ps); nhook(k,"_commitTransitionToAppeared:animated:",n_cm,&o_cm);NG("ready");});}
+diff --git a/tools/ios27/s9plus/qo.m b/tools/ios27/s9plus/qo.m
+new file mode 100644
+index 00000000..8f13ef53
+--- /dev/null
++++ b/tools/ios27/s9plus/qo.m
+@@ -0,0 +1,92 @@
++// qo.dylib: an app opens at once. SpringBoard needs about 250 ms of its main thread before its own zoom starts; the zoom shown here is given to the compositor (another process) in the tap itself, with the app's last picture,
++// and runs by itself while SpringBoard works underneath. Taken away when the real transition has ended.
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++#import <objc/message.h>
++#import <IOSurface/IOSurfaceRef.h>
++#include <dlfcn.h>
++#include <ctype.h>
++#include <notify.h>
++#include <unistd.h>
++#include <stdio.h>
++#include <sys/sysctl.h>
++#define S(x) sel_registerName(x)
++#define OB(o,x) ((id(*)(id,SEL))objc_msgSend)(o,S(x))
++static FILE *lg;static double T0;
++#define LG(...) do{if(lg){fprintf(lg,"%.1f ",(CACurrentMediaTime()-T0)*1e3);fprintf(lg,__VA_ARGS__);fputc('\n',lg);}}while(0)
++static UIWindow *win;static CALayer *clip;static unsigned gen;static double tap;static NSString *opening;static BOOL mine;
++static NSCache *pics;static dispatch_queue_t q;
++static void hook(const char *k,const char *n,void *f,void *o){Class c=objc_getClass(k);Method m=c?class_getInstanceMethod(c,S(n)):0;if(!m){LG("no %s %s",k,n);return;}*(IMP*)o=method_getImplementation(m);if(!class_addMethod(c,S(n),(IMP)f,method_getTypeEncoding(m)))method_setImplementation(class_getInstanceMethod(c,S(n)),(IMP)f);}
++static id app(NSString *b){id c=OB(objc_getClass("SBApplicationController"),"sharedInstance");return b&&c?((id(*)(id,SEL,id))objc_msgSend)(c,S("applicationWithBundleIdentifier:"),b):nil;}
++/* the newest full-screen upright picture iOS keeps of the app */
++static UIImage *picture(NSString *b,NSInteger style,CGSize z){
++	@try{id a=app(b);if(!a)return nil;id m=OB(a,"_snapshotManifest");if(![m respondsToSelector:S("_allSnapshotGroups")])return nil;
++		id best=nil;NSDate *bd=nil;BOOL bs=NO;
++		id G=OB(m,"_allSnapshotGroups");for(id g in G){id L=[g respondsToSelector:S("snapshots")]?OB(g,"snapshots"):nil;for(id s in L){
++			NSInteger ty=[[s valueForKey:@"contentType"] integerValue];if(ty>1||[[s valueForKey:@"interfaceOrientation"] integerValue]>1)continue;
++			if(!((BOOL(*)(id,SEL))objc_msgSend)(s,S("fileExists")))continue;
++			CGSize r=[[s valueForKey:@"referenceSize"] CGSizeValue];if(fabs(r.width-z.width)>1||fabs(r.height-z.height)>1)continue;
++			if([[s valueForKey:@"userInterfaceStyle"] integerValue]!=style)continue;BOOL st=ty==0; /* what it looked like, or its launch picture */NSDate *d=[s valueForKey:@"creationDate"]?:NSDate.distantPast;
++			if(!best||(st&&!bs)||(st==bs&&[d compare:bd]==NSOrderedDescending)){best=s;bd=d;bs=st;}}}
++		if(!best)return nil;
++		return ((id(*)(id,SEL,NSInteger))objc_msgSend)(best,S("imageForInterfaceOrientation:"),1);
++	}@catch(NSException *e){LG("picture: %s",e.reason.UTF8String);return nil;}}
++static NSString *bid(id iv){@try{id ic=OB(iv,"icon");return [ic respondsToSelector:S("applicationBundleID")]?OB(ic,"applicationBundleID"):nil;}@catch(NSException *e){return nil;}}
++static NSString *key(NSString *b,NSInteger st){return [NSString stringWithFormat:@"%@/%ld",b,(long)st];}
++static void load(UIView *iv){NSString *b=bid(iv);if(!b)return;NSInteger st=UIScreen.mainScreen.traitCollection.userInterfaceStyle;CGSize z=UIScreen.mainScreen.bounds.size;NSString *k=key(b,st);
++	dispatch_async(q,^{double t=CACurrentMediaTime();UIImage *i=picture(b,st,z);if(!i)i=(id)NSNull.null;else{UIImage *d=[i imageByPreparingForDisplay];if(d)i=d;}[pics setObject:i forKey:k];LG("picture of %s %s in %.1f ms",b.UTF8String,i==(id)NSNull.null?"none":"ready",(CACurrentMediaTime()-t)*1e3);});}
++static void gone(const char *why,double fade){if(!clip)return;CALayer *c=clip;UIWindow *w=win;clip=nil;opening=nil;unsigned g=++gen;LG("away: %s",why);
++	if(fade<=0){w.hidden=YES;[c removeFromSuperlayer];return;}
++	[CATransaction begin];[CATransaction setCompletionBlock:^{[c removeFromSuperlayer];if(g==gen)w.hidden=YES;}];
++	CABasicAnimation *a=[CABasicAnimation animationWithKeyPath:@"opacity"];a.fromValue=@1;a.toValue=@0;a.duration=fade;c.opacity=0;[c addAnimation:a forKey:@"o"];[CATransaction commit];}
++static CASpringAnimation *spring(NSString *k,id a,id b){CASpringAnimation *s=[CASpringAnimation animationWithKeyPath:k];s.fromValue=a;s.toValue=b;s.mass=1;double w=2*M_PI/.36;s.stiffness=w*w;s.damping=2*w*.95;s.duration=s.settlingDuration;return s;}
++static BOOL start_zoom(UIView *iv){
++	NSString *b=bid(iv);UIWindow *iw=iv.window;if(!b||!iw||clip||UIAccessibilityIsReduceMotionEnabled())return NO;
++	if([iv respondsToSelector:S("isEditing")]&&((BOOL(*)(id,SEL))objc_msgSend)(iv,S("isEditing")))return NO;
++	UIScreen *sc=iw.screen;CGSize z=sc.bounds.size;if(z.width>z.height)return NO;
++	dispatch_sync(q,^{});UIImage *i=[pics objectForKey:key(b,sc.traitCollection.userInterfaceStyle)];if(!i||i==(id)NSNull.null){LG("no picture of %s",b.UTF8String);return NO;}
++	CGRect f=((CGRect(*)(id,SEL))objc_msgSend)(iv,S("iconImageFrame"));f=[iv convertRect:f toView:nil];if(f.size.width<20||f.size.width>200||fabs(f.size.width-f.size.height)>2)return NO;
++	if(!win){win=[[UIWindow alloc]initWithWindowScene:iw.windowScene];win.userInteractionEnabled=NO;win.backgroundColor=nil;win.windowLevel=UIWindowLevelStatusBar-2;win.rootViewController=[UIViewController new];win.rootViewController.view.hidden=YES;}
++	gen++;opening=b;tap=CACurrentMediaTime();
++	[CATransaction begin];[CATransaction setDisableActions:YES];
++	double k=f.size.width/z.width;CALayer *c=[CALayer layer],*p=[CALayer layer],*ic=[CALayer layer];
++	c.masksToBounds=YES;c.cornerCurve=kCACornerCurveContinuous;c.bounds=(CGRect){0,0,z};c.position=(CGPoint){z.width/2,z.height/2};c.cornerRadius=0;
++	p.contents=(id)i.CGImage;p.anchorPoint=(CGPoint){0,0};p.bounds=(CGRect){0,0,z};p.position=(CGPoint){0,0};[c addSublayer:p];
++	UIView *im=OB(iv,"iconImageView");UIImage *ii=[im respondsToSelector:S("contentsImage")]?OB(im,"contentsImage"):nil;
++	ic.contents=(id)ii.CGImage;ic.anchorPoint=(CGPoint){0,0};ic.bounds=(CGRect){0,0,z.width,z.width};ic.opacity=0;[c addSublayer:ic];
++	[win.layer addSublayer:c];win.hidden=NO;clip=c;
++	[c addAnimation:spring(@"bounds",[NSValue valueWithCGRect:(CGRect){0,0,f.size}],[NSValue valueWithCGRect:c.bounds]) forKey:@"b"];
++	[c addAnimation:spring(@"position",[NSValue valueWithCGPoint:(CGPoint){CGRectGetMidX(f),CGRectGetMidY(f)}],[NSValue valueWithCGPoint:c.position]) forKey:@"p"];
++	[c addAnimation:spring(@"cornerRadius",@(f.size.width*.225),@0) forKey:@"r"];
++	[p addAnimation:spring(@"transform.scale",@(k),@1) forKey:@"s"];[ic addAnimation:spring(@"transform.scale",@(k),@1) forKey:@"s"];
++	CABasicAnimation *o=[CABasicAnimation animationWithKeyPath:@"opacity"];o.fromValue=@1;o.toValue=@0;o.duration=.16;[ic addAnimation:o forKey:@"o"];
++	[CATransaction commit];[CATransaction flush];
++	unsigned g=gen;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==gen)gone("time",.1);});
++	LG("zoom %s from %.0f %.0f %.0f",b.UTF8String,f.origin.x,f.origin.y,f.size.width);return YES;}
++static void off(const char *why,double at){double w=at-CACurrentMediaTime();unsigned g=gen;if(w<=0)gone(why,.1);else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(w*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==gen)gone(why,.1);});}
++static double lasttap;static void used(NSString*);
++static void(*o_launch)(id,SEL,id,id,NSInteger);
++static void n_launch(id s,SEL c,id iv,id a,NSInteger m){LG("tap");lasttap=CACurrentMediaTime();used(bid(iv));if(access("/private/var/db/qo.off",0))@try{start_zoom(iv);}@catch(NSException *e){LG("zoom: %s",e.reason.UTF8String);}mine=YES;o_launch(s,c,iv,a,m);mine=NO;LG("launch returned");if(clip)off("covered",MAX(tap+.42,CACurrentMediaTime()+.25));}
++static void(*o_tb)(UIView*,SEL,id,id);static void n_tb(UIView *s,SEL c,id t,id e){load(s);o_tb(s,c,t,e);}
++static void(*o_end)(id,SEL,id);static void n_end(id s,SEL c,id e){o_end(s,c,e);LG("transition ended");if(!clip)return;off("transition",tap+.42);}
++static void(*o_begin)(id,SEL,id);static void n_begin(id s,SEL c,id t){if(clip&&!mine)gone("another transition",0);o_begin(s,c,t);LG("transition begins");}
++/* hidden behind the picture, SpringBoard's own zoom need not take its time */
++static double(*o_resp)(id,SEL),(*o_tresp)(id,SEL);static double n_resp(id s,SEL c){double v=o_resp(s,c);return clip&&v>.06?.06:v;}static double n_tresp(id s,SEL c){double v=o_tresp(s,c);return clip&&v>.06?.06:v;}
++/* after a start nothing runs yet and a first opening takes seconds: the apps opened most are started asleep, one at a time, while the phone is otherwise quiet (off: /private/var/db/prewarm.off) */
++#define USED "/private/var/mobile/Library/s9-used-apps.plist"
++static void used(NSString *b){if(!b)return;dispatch_async(q,^{NSMutableDictionary *d=[NSMutableDictionary dictionaryWithContentsOfFile:@USED]?:[NSMutableDictionary new];double sum=0;for(NSString *k in d)sum+=[d[k] doubleValue];
++	if(sum>200)for(NSString *k in d.allKeys){double v=[d[k] doubleValue]/2;if(v<.5)[d removeObjectForKey:k];else d[k]=@(v);}
++	d[b]=@([d[b] doubleValue]+1);[d writeToFile:@USED atomically:YES];});}
++static BOOL running(NSString *b){id a=app(b);if(!a)return YES;id st=[a respondsToSelector:S("processState")]?OB(a,"processState"):nil;return st&&((BOOL(*)(id,SEL))objc_msgSend)(st,S("isRunning"));}
++static int memlevel(void){int v=0;size_t n=sizeof v;return sysctlbyname("kern.memorystatus_level",&v,&n,0,0)?100:v;}
++static void prewarm(NSMutableArray *l){if(!l.count||memlevel()<32){LG("prewarm done, memory %d",memlevel());return;}
++	double w=5;if(CACurrentMediaTime()-lasttap<4)w=4;else{NSString *b=l[0];[l removeObjectAtIndex:0];if(running(b))w=.1;else{BOOL y=((BOOL(*)(id,SEL,id,BOOL))objc_msgSend)(UIApplication.sharedApplication,S("launchApplicationWithIdentifier:suspended:"),b,YES);LG("prewarm %s: %d, memory %d",b.UTF8String,y,memlevel());}}
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(w*NSEC_PER_SEC)),dispatch_get_main_queue(),^{prewarm(l);});}
++static void prewarm_start(void){if(access("/private/var/db/prewarm.off",0)==0)return;NSDictionary *d=[NSDictionary dictionaryWithContentsOfFile:@USED]?:@{};
++	NSMutableArray *l=[[d keysSortedByValueUsingComparator:^(id a,id b){return [b compare:a];}] mutableCopy];for(NSString *b in @[@"com.apple.MobileSMS",@"com.apple.mobilesafari",@"com.apple.mobilephone",@"com.apple.Preferences",@"com.apple.mobileslideshow",@"com.apple.AppStore"])if(![l containsObject:b])[l addObject:b];
++	if(l.count>8)[l removeObjectsInRange:NSMakeRange(8,l.count-8)];prewarm(l);}
++__attribute__((constructor)) static void start(void){lg=fopen("/private/var/local/oslog/qo.log","a");if(lg)setvbuf(lg,0,_IOLBF,0);T0=CACurrentMediaTime();
++	pics=[NSCache new];pics.countLimit=3;q=dispatch_queue_create("qo",dispatch_queue_attr_make_with_qos_class(0,QOS_CLASS_USER_INITIATED,0));
++	dispatch_async(dispatch_get_main_queue(),^{
++		hook("SBHIconManager","launchFromIconView:withActions:modifierFlags:",n_launch,&o_launch);hook("SBIconView","touchesBegan:withEvent:",n_tb,&o_tb);
++		hook("SBLayoutStateTransitionCoordinator","endTransitionWithError:",n_end,&o_end);hook("SBLayoutStateTransitionCoordinator","beginTransitionForWorkspaceTransaction:",n_begin,&o_begin);hook("SBFFluidBehaviorSettings","response",n_resp,&o_resp);hook("SBFFluidBehaviorSettings","_effectiveTrackingResponse",n_tresp,&o_tresp);LG("ready");dispatch_after(dispatch_time(DISPATCH_TIME_NOW,40*NSEC_PER_SEC),dispatch_get_main_queue(),^{prewarm_start();});});}
 diff --git a/tools/ios27/s9plus/s9sb.m b/tools/ios27/s9plus/s9sb.m
 new file mode 100644
-index 00000000..73ffe692
+index 00000000..37fafb40
 --- /dev/null
 +++ b/tools/ios27/s9plus/s9sb.m
 @@ -0,0 +1,296 @@
@@ -4243,7 +4467,7 @@ index 00000000..73ffe692
 +/* Two starts in a row that ended within 40 s: this start goes without the library, so that a fault of ours cannot keep the phone in a loop. */
 +static BOOL faulty(void){const char *p="/private/var/mobile/Library/s9sb.starts";char b[2]={'0',0};int fd=open(p,O_RDWR|O_CREAT,0644);if(fd<0)return NO;if(read(fd,b,1)!=1||b[0]<'0'||b[0]>'9')b[0]='0';int n=b[0]-'0';b[0]=n<9?n+'1':'9';pwrite(fd,b,1,0);close(fd);
 +	after(40,^{int f=open(p,O_WRONLY);if(f>=0){pwrite(f,"0",1,0);close(f);}});if(n>=2)fprintf(LOGF,"s9sb: %d short starts in a row: off this time\n",n);return n>=2;}
-+__attribute__((constructor)) static void start(void){{int t;notify_register_dispatch("org.s9.looks.relaunch",&t,dispatch_get_main_queue(),^(int q){exit(0);});}if(faulty())return;dlopen("/usr/lib/ng.dylib",RTLD_NOW);materials();library();hook(objc_getClass("SBApplicationInfo"),"disablesClassicMode",n_dcm,&o_dcm);screentype();notchless();after(11,^{ccready();});after(8,^{sbup=YES;});
++__attribute__((constructor)) static void start(void){{int t;notify_register_dispatch("org.s9.looks.relaunch",&t,dispatch_get_main_queue(),^(int q){exit(0);});}if(faulty())return;dlopen("/usr/lib/ng.dylib",RTLD_NOW);dlopen("/usr/lib/qo.dylib",RTLD_NOW);dlopen("/usr/lib/nq.dylib",RTLD_NOW);materials();library();hook(objc_getClass("SBApplicationInfo"),"disablesClassicMode",n_dcm,&o_dcm);screentype();notchless();after(11,^{ccready();});after(8,^{sbup=YES;});
 +	hook(objc_getClass("SBTodayViewController"),"iconListView:didAddIconView:",n_added,&o_added);
 +	hook(objc_getClass("SBTodayViewController"),"viewWillAppear:",n_wa,&o_wa);hook(objc_getClass("SBTodayViewController"),"viewDidDisappear:",n_dd,&o_dd);
 +	hook(objc_getClass("SBHomeScreenController"),"_newTodayViewControllerWithIconManager:iconListModel:rootFolder:location:",n_new,&o_new);

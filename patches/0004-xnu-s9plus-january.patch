@@ -129,16 +129,21 @@ index 6cb8662..129c991 100644
  	}
  	buf_biodone(bp);
 diff --git a/bsd/dev/starlte_smp.c b/bsd/dev/starlte_smp.c
-index 49d090f..e1b1a2d 100644
+index 49d090f..c955405 100644
 --- a/bsd/dev/starlte_smp.c
 +++ b/bsd/dev/starlte_smp.c
-@@ -1053,3 +1053,16 @@ hakios_chains_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
+@@ -1053,3 +1053,21 @@ hakios_chains_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
  }
  SYSCTL_PROC(_kern_hakios, OID_AUTO, chains, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, hakios_chains_sysctl, "I", "N: keep sweetprof_pid's chains from N ms on; 0: print them");
  #endif
 +
 +extern int hakios_jit_fix;
 +extern uint64_t hakios_jit_fixed;
++extern int hakios_icache_skip;
++extern uint64_t hakios_icache_n[2];
++SYSCTL_INT(_kern_hakios, OID_AUTO, icache_skip, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_icache_skip, 0, "");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, icache_cleaned, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_icache_n[0], "");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, icache_emptied, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_icache_n[1], "");
 +SYSCTL_INT(_kern_hakios, OID_AUTO, jit_fix, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_jit_fix, 0, "");
 +SYSCTL_QUAD(_kern_hakios, OID_AUTO, jit_fixed, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_jit_fixed, "");
 +
@@ -149,6 +154,32 @@ index 49d090f..e1b1a2d 100644
 +extern uint32_t hakios_eof_zeroed;
 +SYSCTL_INT(_kern_hakios, OID_AUTO, eof_zero, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_eof_zero, 0, "");
 +SYSCTL_UINT(_kern_hakios, OID_AUTO, eof_zeroed, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_eof_zeroed, 0, "");
+diff --git a/bsd/dev/starlte_touch.c b/bsd/dev/starlte_touch.c
+index 2b538c8..c3e8ed3 100644
+--- a/bsd/dev/starlte_touch.c
++++ b/bsd/dev/starlte_touch.c
+@@ -1019,3 +1019,21 @@ starlte_touch_probe(void)
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_STARLTE */
++
++/* kern.hakios.touch="X Y [X2 Y2 [MS]]": the USB console's touch for a shell on the phone; root only */
++static int
++touch_line_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	char line[64] = "";
++	int changed = 0;
++	int error = sysctl_io_string(req, line, sizeof(line), 0, &changed);
++
++	if (error == 0 && changed) {
++		hakios_input_console_touch(line);
++	}
++	return error;
++}
++SYSCTL_PROC(_kern_hakios, OID_AUTO, touch, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, touch_line_sysctl, "A", "");
++
++extern uint64_t sweet_hid_finger;
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, finger, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_hid_finger, "the last touch event");
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 604d137..87bb371 100644
 --- a/bsd/kern/kern_exec.c
@@ -286,24 +317,116 @@ index 7ae2f39..4adda66 100644
  	}
  
  	if ((io_size > SPLIT_PAGEIN_MAX_IOSIZE) && vnode_isonssd(vp) && split_pgin) {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 2305a73..643f53f 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1144,9 +1144,14 @@ sweet_hid_key(int key, int down)
+ uint64_t sweet_hid_touch_at;
+ extern "C" void sweet_fb_trace_event(char what, uint32_t arg);
+ 
++extern "C" { uint64_t sweet_hid_finger; }   /* kern.hakios.finger */
++
+ extern "C" void
+ sweet_hid_touch(int finger, int down, int x, int y)
+ {
++	static uint32_t count;
++	__atomic_store_n(&sweet_hid_finger, (uint64_t)++count << 32 | (down != 0 ? 1u << 31 : 0u) |
++	    ((uint32_t)(x < 0 ? 0 : x) & 0x7fffu) << 16 | ((uint32_t)(y < 0 ? 0 : y) & 0xffffu), __ATOMIC_RELAXED);
+ 	__atomic_store_n(&sweet_hid_touch_at, mach_absolute_time(), __ATOMIC_RELAXED);
+ 	sweet_fb_trace_event('I', (down != 0 ? 1000000u : 0u) + (uint32_t)(y < 0 ? 0 : y));      /* (the frame trace: the finger) */
+ 	if (gSweetTouch) {
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index 466c4ca..555c30e 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -46,6 +46,7 @@
+ #include <vm/pmap.h>
+ 
+ #include <arm/misc_protos.h>
++#include <os/atomic_private.h>
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+ 
+ /*
+@@ -275,6 +276,11 @@ dcache_incoherent_io_store64(
+ 	return;
+ }
+ 
++#define HAKIOS_XSEEN_PAGES (0xA00000u)        /* physical memory up to 40 GB, 4 KB a page */
++static uint32_t hakios_xseen[HAKIOS_XSEEN_PAGES / 32];
++int hakios_icache_skip = 1;
++uint64_t hakios_icache_n[2];                   /* new pages of code: cleaned only, whole instruction cache emptied */
++
+ void
+ cache_sync_page(
+ 	ppnum_t pp
+@@ -284,6 +290,18 @@ cache_sync_page(
+ 
+ 	if (isphysmem(paddr)) {
+ 		vm_offset_t     vaddr = phystokv(paddr);
++		/* fa159: the caches are physically tagged, so lines of this page can only be there if it was mapped executable before, and
++		 * every such mapping came through here first (vm_fault_enter_set_mapped). The full invalidation stops all eight cores' fetch. */
++		if (pp < HAKIOS_XSEEN_PAGES) {
++			const uint32_t bit = 1u << (pp & 31);
++
++			if (!(os_atomic_or_orig(&hakios_xseen[pp >> 5], bit, relaxed) & bit) && hakios_icache_skip) {
++				os_atomic_inc(&hakios_icache_n[0], relaxed);
++				CleanPoU_DcacheRegion(vaddr, PAGE_SIZE);
++				return;
++			}
++		}
++		os_atomic_inc(&hakios_icache_n[1], relaxed);
+ 		InvalidatePoU_IcacheRegion(vaddr, PAGE_SIZE);
+ 	} else {
+ 		FlushPoC_Dcache();
 diff --git a/osfmk/arm64/sweet_a64e.c b/osfmk/arm64/sweet_a64e.c
-index 5933f62..ff1b2e1 100644
+index 5933f62..6c64eb7 100644
 --- a/osfmk/arm64/sweet_a64e.c
 +++ b/osfmk/arm64/sweet_a64e.c
-@@ -962,6 +962,35 @@ emulate_fp16_m3_more(arm_saved_state_t *ss, arm_neon_saved_state64_t *ns, uint32
+@@ -609,12 +609,14 @@ sweet_a55_native_m3_lacks(uint32_t w)
+ bool
+ sweet_a55_retry_ok(uint32_t w, thread_t th, uint64_t pc)
+ {
+-	static struct { thread_t th; uint64_t pc; uint32_t n; } tab[64];
++	static struct { thread_t th; uint64_t pc, last; uint32_t n; } tab[64];
++	uint64_t now = mach_absolute_time(), gap;
+ 	if (!sweet_a55_native_m3_lacks(w)) {
+ 		return false;
+ 	}
+ 	unsigned i = (unsigned)(((uintptr_t)th >> 6) ^ (pc >> 2)) % 64;
+-	if (tab[i].th == th && tab[i].pc == pc) {
++	nanoseconds_to_absolutetime(20ULL * NSEC_PER_MSEC, &gap);
++	if (tab[i].th == th && tab[i].pc == pc && now - tab[i].last < gap) {
+ 		if (tab[i].n >= 4) {
+ 			return false;
+ 		}
+@@ -624,6 +626,7 @@ sweet_a55_retry_ok(uint32_t w, thread_t th, uint64_t pc)
+ 		tab[i].pc = pc;
+ 		tab[i].n = 1;
+ 	}
++	tab[i].last = now;
+ 	sweet_a55_retries++;
+ 	return true;
+ }
+@@ -962,6 +965,40 @@ emulate_fp16_m3_more(arm_saved_state_t *ss, arm_neon_saved_state64_t *ns, uint32
  {
  	unsigned rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
  	uint32_t cpsr = get_saved_state_cpsr(ss);
-+	if ((w & 0xFFE00C00) == 0x1EE00800 && ((w >> 12) & 15) <= 8) {  /* FMUL FDIV FADD FSUB FMAX FMIN FMAXNM FMINNM FNMUL Hd, Hn, Hm */
++	bool lane = (w & 0xFFC0F400) == 0x5F009000;             /* FMUL Hd, Hn, Vm.H[i] */
++	if (lane || ((w & 0xFFE00C00) == 0x1EE00800 && ((w >> 12) & 15) <= 8)) {  /* FMUL FDIV FADD FSUB FMAX FMIN FMAXNM FMINNM FNMUL Hd, Hn, Hm */
 +		/* in double precision, then rounded once: exact (53 >= 2 * 11 + 2) */
 +		boolean_t ints = ml_set_interrupts_enabled(FALSE);
 +		uint64_t a = 0, b = 0, d[2] = { 0, 0 }, was = __builtin_arm_rsr64("FPCR"), sr = __builtin_arm_rsr64("FPSR"), out;
 +		memcpy(&a, &ns->v.q[rn], 2);
-+		memcpy(&b, &ns->v.q[rm], 2);
++		if (lane) {
++			memcpy(&b, (const char *)&ns->v.q[rm & 15] + 2 * (((w >> 11) & 1) << 2 | ((w >> 20) & 3)), 2);
++		} else {
++			memcpy(&b, &ns->v.q[rm], 2);
++		}
 +		__builtin_arm_wsr64("FPCR", ns->fpcr);
 +		__builtin_arm_wsr64("FPSR", ns->fpsr);
 +#define H2(OP) __asm__ volatile (".arch_extension fp\n fmov d0, %1\n fmov d1, %2\n fcvt d0, h0\n fcvt d1, h1\n " OP " d0, d0, d1\n fcvt h0, d0\n fmov %0, d0" : "=r"(out) : "r"(a), "r"(b) : "memory")
-+		switch ((w >> 12) & 15) {
++		switch (lane ? 0 : (w >> 12) & 15) {
 +		case 0: H2("fmul"); break;
 +		case 1: H2("fdiv"); break;
 +		case 2: H2("fadd"); break;
@@ -326,7 +449,7 @@ index 5933f62..ff1b2e1 100644
  	if ((w & 0xFFE00C00) == 0x1EE00400) {                   /* FCCMP/FCCMPE Hn, Hm, #nzcv, cond */
  		uint32_t nzcv = w & 0xf;
  		if (fp16_cond_holds((w >> 12) & 0xf, cpsr)) {
-@@ -1071,6 +1100,60 @@ emulate_fp16_m3(arm_saved_state_t *ss, uint32_t w)
+@@ -1071,6 +1108,60 @@ emulate_fp16_m3(arm_saved_state_t *ss, uint32_t w)
  }
  
  static bool sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w);
@@ -387,7 +510,7 @@ index 5933f62..ff1b2e1 100644
  bool
  sweet_a64e_emulate(arm_saved_state_t *ss, uint32_t w)
  {
-@@ -1100,6 +1183,7 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
+@@ -1100,6 +1191,7 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
  
  	if ((w & 0xFFFFFBFF) == 0xD65F0BFF) {                   /* RETAA, RETAB */
  		set_saved_state_pc(ss, reg_get(ss, 30, false));
@@ -395,7 +518,7 @@ index 5933f62..ff1b2e1 100644
  		sweet_a64e_counts[0]++;
  		return true;
  	}
-@@ -1112,6 +1196,7 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
+@@ -1112,6 +1204,7 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
  			return false;
  		}
  		set_saved_state_pc(ss, target);
@@ -403,7 +526,7 @@ index 5933f62..ff1b2e1 100644
  		sweet_a64e_counts[1]++;
  		return true;
  	}
-@@ -1131,12 +1216,14 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
+@@ -1131,12 +1224,14 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
  		}
  		reg_set(ss, rt, false, val);
  		set_saved_state_pc(ss, pc + 4);

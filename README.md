@@ -32,18 +32,18 @@ Average time per frame during fast scrolling at 828 × 1702, with Liquid Glass o
 | Screen | Time per frame |
 | --- | --- |
 | Files | 16.7 |
-| Messages | 16.7 |
-| App Library | 16.9 |
-| App Store | 16.9 |
+| Messages | 17.0 |
+| App Library | 16.7–17.0 |
+| App Store | 17.1 |
 | Home | 17.1 |
-| Calendar | 17.2 |
+| Calendar | 17.1 |
 | Settings | 17.3 |
-| Maps | 17.4 |
-| Notes | 17.7 |
-| Safari | 17.2–18.9 |
-| Music | 19.2 |
-| Photos | 19.3 |
-| Weather | 20–32 |
+| Maps | 17.6 |
+| Notes | 17.5 |
+| Safari | 17.3 |
+| Music | 19.1 |
+| Photos | 18.6 |
+| Weather | 20–29 |
 
 Opening Control Centre takes 16.7 ms per frame. 13% of its frames were slow with Liquid Glass on, and 0 to 2% with it off.
 
@@ -51,7 +51,7 @@ Opening Control Centre takes 16.7 ms per frame. 13% of its frames were slow with
 - Photos has a few pauses of 70 to 100 ms.
 - Weather is the slowest app. One CPU core is busy the whole time it scrolls.
 - Control Centre pulled down quickly starts about 0.14 s after the finger touches (it was 0.24 s).
-- Opening an app takes about a quarter of a second before the animation starts. In that time the CPU mostly waits for memory, so a faster clock hardly helps.
+- Apps, the notification shade and the keyboard start to move at once. iOS needs 0.3 to 0.8 s of CPU time before its own animation starts on this phone, so the last picture of the app, shade or keyboard moves first, and the real one takes its place when it is ready. The keyboard part is not active in Safari and Photos. None of it is active in landscape for the shade and apps.
 - When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
 
 ## looksmgr
