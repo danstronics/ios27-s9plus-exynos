@@ -5006,10 +5006,10 @@ index 00000000..8c2b84ce
 +__attribute__((used, section("__DATA,__interpose"))) static struct { P a, b; } I[] = { { (P)mine, (P)pthread_create } };
 diff --git a/tools/ios27/s9plus/kb.m b/tools/ios27/s9plus/kb.m
 new file mode 100644
-index 00000000..1d76bd30
+index 00000000..83b1531d
 --- /dev/null
 +++ b/tools/ios27/s9plus/kb.m
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,163 @@
 +// kb.dylib: the keyboard of every app, quicker to come up. Its paddings (iPhone model, safe area, mode) are asked for dozens of times per layout and each time the keyboard's window is looked for from scratch: a fifth of the time to open it.
 +// Kept for the keyboard, window, size, safe area and orientation they were worked out for, and for no longer than one turn of the run loop.
 +#import <UIKit/UIKit.h>
@@ -5045,10 +5045,16 @@ index 00000000..1d76bd30
 +/* Without glass (feature SwiftUI/Solarium off) the keyboard, drawn by another program, comes with nothing behind it and the page shows through:
 +   its placeholder in this app gets a plain colour. */
 +#include <dlfcn.h>
++static CALayer *pl;
 +static void (*o_move)(UIView*,SEL);
-+static void n_move(UIView *v,SEL c){o_move(v,c);if(v.window)v.backgroundColor=[UIColor colorWithDynamicProvider:^UIColor*(UITraitCollection *t){return t.userInterfaceStyle==UIUserInterfaceStyleDark?[UIColor colorWithWhite:.11 alpha:1]:[UIColor colorWithRed:.82 green:.83 blue:.86 alpha:1];}];}
++static __weak UIView *back;
++static void n_move(UIView *v,SEL c){o_move(v,c);if(v.window)back=v;if(v.window)v.backgroundColor=[UIColor colorWithDynamicProvider:^UIColor*(UITraitCollection *t){return t.userInterfaceStyle==UIUserInterfaceStyleDark?[UIColor colorWithWhite:.11 alpha:1]:[UIColor colorWithRed:.82 green:.83 blue:.86 alpha:1];}];}
++/* The boxes around it are made with no size inside an animation, and would be seen growing from a point: they have their size at once and it comes up from below, as the keys do */
++static void grow(void){UIView *v=back;if(!v.window||pl)return;BOOL g=NO;for(UIView *x=v;x&&x!=v.window;x=x.superview)for(NSString *k in x.layer.animationKeys)if([k hasPrefix:@"bounds"]){CAAnimation *a=[x.layer animationForKey:k];id d=[a isKindOfClass:CABasicAnimation.class]?((CABasicAnimation*)a).fromValue:nil;CGSize s={0,0};if([d isKindOfClass:NSValue.class]){const char *t=[d objCType];if(strstr(t,"CGRect"))s=[d CGRectValue].size;else if(strstr(t,"CGSize"))s=[d CGSizeValue];}if(fabs(s.width)>=x.bounds.size.width-1||s.width==0)g=YES;}
++	if(!g)return;CGFloat h=v.bounds.size.height;for(UIView *x=v;x&&x!=v.window;x=x.superview)[x.layer removeAllAnimations];CASpringAnimation *a=[CASpringAnimation animationWithKeyPath:@"position.y"];a.fromValue=@(h);a.toValue=@0;a.additive=YES;double f=2*M_PI/.38;a.stiffness=f*f;a.damping=2*f;a.duration=a.settlingDuration;[v.layer addAnimation:a forKey:@"first"];}
 +static void behind(void){BOOL(*f)(void)=dlsym(RTLD_DEFAULT,"_UISolariumEnabled");Class k=objc_getClass("_UIRemoteKeyboardPlaceholderView");if(!f||!k||f())return;
-+	SEL s=@selector(didMoveToWindow);Method m=class_getInstanceMethod(k,s);o_move=(void*)method_getImplementation(m);if(!class_addMethod(k,s,(IMP)n_move,method_getTypeEncoding(m)))method_setImplementation(m,(IMP)n_move);}
++	SEL s=@selector(didMoveToWindow);Method m=class_getInstanceMethod(k,s);o_move=(void*)method_getImplementation(m);if(!class_addMethod(k,s,(IMP)n_move,method_getTypeEncoding(m)))method_setImplementation(m,(IMP)n_move);
++	[NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardWillShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){SEL h=sel_registerName("addCommitHandler:forPhase:");if([CATransaction respondsToSelector:h])((void(*)(id,SEL,void(^)(void),int))objc_msgSend)(CATransaction.class,h,^{grow();},1);}];}
 +/* THE KEYBOARD AT ONCE. An app works about half a second on its main thread before its keyboard starts to move, each time. The picture of the same keyboard, taken the last time, is sent up by the compositor as soon as the field
 +   is touched; the real one is put in its place, without an animation of its own, when it is ready. The suggestions bar is another program's and is never in the picture: no text of the user's. */
 +#include <fcntl.h>
@@ -5059,7 +5065,7 @@ index 00000000..1d76bd30
 +#define PICS @"/private/var/mobile/Library/Caches/kbpics"
 +static FILE *lg;static double T0;
 +#define LG(...) do{if(lg){fprintf(lg,"%.1f ",(CACurrentMediaTime()-T0)*1e3);fprintf(lg,__VA_ARGS__);fputc('\n',lg);}}while(0)
-+static BOOL up;static UIWindow *pw;static CALayer *pl;static unsigned pg;static NSString *want;static NSMutableDictionary *mem;
++static BOOL up;static UIWindow *pw;static unsigned pg;static NSString *want;static NSMutableDictionary *mem;
 +static UIColor *plain(UITraitCollection *t){return t.userInterfaceStyle==UIUserInterfaceStyleDark?[UIColor colorWithWhite:.11 alpha:1]:[UIColor colorWithRed:.82 green:.83 blue:.86 alpha:1];}
 +static long num(id o,const char *n){SEL s=sel_registerName(n);return [o respondsToSelector:s]?((NSInteger(*)(id,SEL))objc_msgSend)(o,s):0;}
 +static BOOL yes(id o,const char *n){SEL s=sel_registerName(n);return [o respondsToSelector:s]?((BOOL(*)(id,SEL))objc_msgSend)(o,s):NO;}
@@ -5128,6 +5134,8 @@ index 00000000..1d76bd30
 +	CGContextTranslateCTM(c,0,H);CGContextScaleCTM(c,sc,-sc);UIGraphicsPushContext(c);[bg setFill];UIRectFill((CGRect){0,0,z});BOOL ok=[h drawViewHierarchyInRect:(CGRect){0,0,z} afterScreenUpdates:YES];{uint32_t *o=(uint32_t*)((char*)d.mutableBytes+sizeof hd);size_t T=lround(top*sc);uint32_t v=o[(T+2)*row/4+4];for(size_t y=0;y<T;y++)for(size_t x=0;x<W;x++)o[y*row/4+x]=v;}UIGraphicsPopContext();CGContextRelease(c);
 +	[UIView performWithoutAnimation:^{[under removeFromSuperview];}];LG("kept %s %zux%zu ok %d, bar %.0f, %.1f ms",n.UTF8String,W,H,ok,top,(CACurrentMediaTime()-t)*1e3);if(!ok)return;
 +	mem[n]=d;dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{mkdir(PICS.UTF8String,0777);chmod(PICS.UTF8String,0777);if(![d writeToFile:[PICS stringByAppendingFormat:@"/%@",n] atomically:YES])[d writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:n] atomically:YES];});}
++/* when the main thread has sent what it did and has nothing left: "did show" comes long before, and the search of Settings works on for 0.3 s */
++static void calm(void(^f)(void)){CFRunLoopObserverRef o=CFRunLoopObserverCreateWithHandler(0,kCFRunLoopBeforeWaiting,false,3000000,^(CFRunLoopObserverRef a,CFRunLoopActivity b){LG("calm");f();});CFRunLoopAddObserver(CFRunLoopGetMain(),o,kCFRunLoopCommonModes);CFRelease(o);}
 +static void quick(void){
 +	if(access("/private/var/db/ko.off",0)==0||!UIApplication.sharedApplication||[NSBundle.mainBundle.bundlePath hasSuffix:@".appex"])return;
 +	T0=CACurrentMediaTime();if(access("/private/var/db/ko.log",0)==0){lg=fopen([NSTemporaryDirectory() stringByAppendingPathComponent:@"ko.log"].fileSystemRepresentation,"a");if(lg)setvbuf(lg,0,_IOLBF,0);}mem=[NSMutableDictionary new];
@@ -5137,7 +5145,7 @@ index 00000000..1d76bd30
 +	[nc addObserverForName:UISceneDidActivateNotification object:nil queue:nil usingBlock:^(NSNotification *n){if([n.object isKindOfClass:UIWindowScene.class])dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.8*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
 +		UIWindowScene *sc=n.object;if(sc.activationState==UISceneActivationStateForegroundActive&&[sc.session.role isEqual:UIWindowSceneSessionRoleApplication])ready(sc);});}];
 +	[nc addObserverForName:UIKeyboardWillShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=YES;LG("will show");}];
-+	[nc addObserverForName:UIKeyboardDidShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=YES;LG("did show");@try{type();}@catch(NSException *e){LG("%s",e.reason.UTF8String);}unsigned g=pg;NSString *m=want;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.12*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==pg)drop("the real one");if(up&&m&&m==want){keep(m);}});}];
++	[nc addObserverForName:UIKeyboardDidShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=YES;LG("did show");@try{type();}@catch(NSException *e){LG("%s",e.reason.UTF8String);}unsigned g=pg;NSString *m=want;calm(^{dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.25*NSEC_PER_SEC)),dispatch_get_main_queue(),^{/* the keys come from another program, some frames after the rest */if(g==pg)drop("the real one");if(up&&m&&m==want){keep(m);}});});}];
 +	[nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;nt=ne;drop("hiding");want=nil;}];
 +	[nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;drop("background");}];
 +}
@@ -5780,10 +5788,10 @@ index 00000000..5edc9916
 +	dispatch_async(dispatch_get_main_queue(),^{if(!on)uikit_glass();install();});}
 diff --git a/tools/ios27/s9plus/nq.m b/tools/ios27/s9plus/nq.m
 new file mode 100644
-index 00000000..f41288a3
+index 00000000..c1db9c1e
 --- /dev/null
 +++ b/tools/ios27/s9plus/nq.m
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,45 @@
 +// nq: the notification shade follows the finger at once. SpringBoard needs about 300 ms of its main thread before the real one moves; until then a thread of its own moves the shade's last picture (kern.hakios.finger).
 +#import <UIKit/UIKit.h>
 +#import <objc/runtime.h>
@@ -5809,7 +5817,10 @@ index 00000000..f41288a3
 +@end
 +static void *nfollow(void *u){pthread_setname_np("nq follow");@autoreleasepool{S9ShadeTick *k=[S9ShadeTick new];k->h=*(double*)u;k->sc=*((double*)u+1);k->py=-1;free(u);
 +	CADisplayLink *l=[CADisplayLink displayLinkWithTarget:k selector:@selector(tick:)];[l addToRunLoop:NSRunLoop.currentRunLoop forMode:NSRunLoopCommonModes];CFRunLoopRun();}return 0;}
-+static void naway(const char *why,double fade){if(!nbusy)return;nbusy=NO;NG("away: %s",why);UIWindow *w=nwin;[UIView animateWithDuration:fade delay:0 options:UIViewAnimationOptionAllowUserInteraction|UIViewAnimationOptionBeginFromCurrentState animations:^{w.alpha=0;} completion:^(BOOL d){if(!nbusy){nrun=0;w.hidden=YES;}}];}
++/* the real shade is not drawn while the picture covers it: one shade a frame for the compositor, not two */
++static __weak CALayer *nhid;static void nreveal(void){CALayer *l=nhid;nhid=nil;if(!l)return;[CATransaction begin];[CATransaction setDisableActions:YES];l.opacity=1;[CATransaction commit];NG("revealed");}
++static void nhide(CALayer *l){if(access("/private/var/db/nq.both",0)==0||l.opacity!=1)return;[CATransaction begin];[CATransaction setDisableActions:YES];l.opacity=0;[CATransaction commit];nhid=l;}
++static void naway(const char *why,double fade){nreveal();if(!nbusy)return;nbusy=NO;NG("away: %s",why);UIWindow *w=nwin;[UIView animateWithDuration:fade delay:0 options:UIViewAnimationOptionAllowUserInteraction|UIViewAnimationOptionBeginFromCurrentState animations:^{w.alpha=0;} completion:^(BOOL d){if(!nbusy){nrun=0;w.hidden=YES;}}];}
 +static BOOL nshow(UIView *v){CGSize z=UIScreen.mainScreen.bounds.size;if(!npic||nbusy||z.width>z.height||!finger()||!v.window.windowScene)return NO;
 +	if(!nwin){nwin=[[UIWindow alloc]initWithWindowScene:v.window.windowScene];nwin.userInteractionEnabled=NO;nwin.backgroundColor=nil;nwin.rootViewController=[UIViewController new];nwin.rootViewController.view.hidden=YES;nclip=[CALayer layer];nclip.masksToBounds=YES;nclip.anchorPoint=(CGPoint){0,0};[nwin.layer addSublayer:nclip];}
 +	[CATransaction begin];[CATransaction setDisableActions:YES];nrun=0;ngoal=-1;nwin.windowLevel=v.window.windowLevel+1;nwin.alpha=1;nclip.bounds=(CGRect){0,0,z};nclip.sublayers=nil;[nclip addSublayer:npic.layer];npic.layer.position=(CGPoint){z.width/2,z.height/2};
@@ -5817,10 +5828,10 @@ index 00000000..f41288a3
 +static void ntake(const char *why){if(nbusy)return;CGSize z=UIScreen.mainScreen.bounds.size;if(z.width>z.height)return;double t=CACurrentMediaTime();UIView *p=[UIScreen.mainScreen snapshotViewAfterScreenUpdates:NO];if(p){npic=p;}NG("picture (%s) %s %.1f ms",why,p?"taken":"none",(CACurrentMediaTime()-t)*1e3);}
 +static BOOL noffq(void){return access("/private/var/db/nq.off",0)==0;}
 +static void(*o_pb)(UIViewController*,SEL,id);static void n_pb(UIViewController *s,SEL c,id g){NG("gesture began, finger %llu",finger()&0xffff);BOOL y=NO;if(!noffq())@try{y=nshow(s.view);}@catch(NSException *e){NG("show: %s",e.reason.UTF8String);}
-+	o_pb(s,c,g);NG("began done%s",y?", picture up":"");if(y){nback=YES;dispatch_after(dispatch_time(0,1200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{naway("time",.12);});}}
++	if(y)nhide(s.view.layer);o_pb(s,c,g);NG("began done%s",y?", picture up":"");if(y){nback=YES;dispatch_after(dispatch_time(0,1200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{naway("time",.12);});}}
 +static void(*o_db)(id,SEL,id);static void n_db(id s,SEL c,id g){if(!noffq())ntake("leaving");o_db(s,c,g);}
 +/* at the same place, and time enough for the compositor to have drawn the real one (its first frame takes it about 100 ms) */
-+static double nreal;static void nmatch(void){dispatch_after(dispatch_time(0,160*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(!nbusy)return;if(fabs(nreal-ncur)<5)naway("real one there",.1);else nback=YES;});}
++static double nreal;static void nmatch(void){nreveal();dispatch_after(dispatch_time(0,160*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(!nbusy)return;if(fabs(nreal-ncur)<5)naway("real one there",.1);else nback=YES;});}
 +/* SpringBoard's own decision, once it has caught up with the finger */
 +static void(*o_cm)(id,SEL,BOOL,BOOL);static void n_cm(id s,SEL c,BOOL a,BOOL an){NG("commits to %d, guessed %d",a,ngoal);if(nbusy){ngoal=a;if(!a)dispatch_after(dispatch_time(0,260*NSEC_PER_MSEC),dispatch_get_main_queue(),^{naway("taken back",.05);});}o_cm(s,c,a,an);}
 +static int nlog;static void(*o_ps)(id,SEL,CGRect,BOOL);static void n_ps(id s,SEL c,CGRect f,BOOL p){o_ps(s,c,f,p);if(nbusy&&nback&&p){nreal=f.origin.y;if(f.origin.y>5-f.size.height&&fabs(nreal-ncur)<5){nback=NO;nmatch();}}if(nlog&&p)NG("real y %.1f h %.1f finger %.1f",f.origin.y,f.size.height,(finger()&0xffff)*UIScreen.mainScreen.bounds.size.height/2960.);}

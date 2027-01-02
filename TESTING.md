@@ -87,6 +87,9 @@
 
 - **Typing can start before the keyboard is ready.** Letters, signs, space and delete touched on the keyboard's picture are kept and typed in order. Five keys at six different delays in Settings' search field: all arrived, one run each. Before, at most one of the five did. In one run the first letter was not a capital.
 - **The keyboard's picture comes up in 1 to 5 ms in Settings too.** It took 310 to 390 ms there, because it waited for the app's own layout. A separate thread now puts it on the screen.
+- **The keyboard no longer flashes.** When the real keyboard took the picture's place, two to four frames were plain grey, because another program draws the keys a little later. The picture now stays until the app is idle and 0.25 s more. On the very first opening a grey block grew from the middle of the screen; the background now slides up. Checked frame by frame in Settings, in the light theme.
+- **The notification shade drops fewer frames.** The real shade is not drawn while its picture covers it. Six openings each way, in turns: frames over 20 ms went from 29% to 14%, the mean from 21.6 to 18.6 ms. One pause of 40 to 47 ms is still there.
+- **The light theme was looked at** in Home, Control Centre, the notification list, a banner, Settings, Messages and Files: all readable.
 - **Search and FaceTime are whole again.** With Liquid Glass off, Search had an empty text field and cut off app names, and FaceTime stayed black. Both now keep the glass. The call screen does too, but it was not seen: there is no SIM in the phone. The first opening of FaceTime after a restart was still black after 8 s once; the next four showed its page.
 - 41 Apple apps were opened and photographed with Liquid Glass off. No other app had missing parts on its first page. Several photos were partly covered by a location alert.
 - Running the app test all day made Apple's server refuse the App Store's catalogue for a while (HTTP 429, too many requests).
