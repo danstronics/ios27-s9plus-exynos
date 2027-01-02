@@ -5638,10 +5638,10 @@ index 00000000..e1687a6a
 +}
 diff --git a/tools/ios27/s9plus/ng.m b/tools/ios27/s9plus/ng.m
 new file mode 100644
-index 00000000..96e9f696
+index 00000000..5edc9916
 --- /dev/null
 +++ b/tools/ios27/s9plus/ng.m
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,130 @@
 +// ng.dylib: SpringBoard without Liquid Glass: the classic blurs instead. After "noglass" 0.1 by meowfox (jinsb.meowfox.net, a script for jinsb), whose findings about
 +// which methods put the glass on are used here; written anew in Objective-C. Not taken: its own Wi-Fi menu.   On while /private/var/db/noglass exists.
 +#import <UIKit/UIKit.h>
@@ -5744,6 +5744,7 @@ index 00000000..96e9f696
 +	says("PLPlatterView","_shouldConfigureGlass",^BOOL(id v,BOOL was){return is(v,"NCPlatterView")?NO:was;});
 +	says("CSCoverSheetViewController","_shouldAllowGlassCoverSheet",^BOOL(id v,BOOL was){return NO;});
 +	around("UIView","nc_configureGlassWithGlassConfiguration:",^BOOL(id v){material(v,THIN,NO);return YES;},nil);
++	around("PLPlatterCustomContentView","layoutSubviews",nil,^(UIView*v){if([[v _background] isKindOfClass:Glass])material(v,UIBlurEffectStyleSystemMaterial,NO);});
 +	// Control Centre
 +	for(NSString*s in @[@"ccui_applyGlass",@"ccui_applyGlassWithGrouping:",@"ccui_applyClearGlass",@"ccui_applyGalleryGlass",@"ccui_applyGalleryGlassWithGrouping:",@"ccui_applySubduedGlass",@"ccui_applySubduedGlassWithGrouping:",@"mru_setGlassBackground"])
 +		around("UIView",s.UTF8String,^BOOL(id v){flat(v);return YES;},nil);
@@ -5821,10 +5822,10 @@ index 00000000..f41288a3
 +	dispatch_async(dispatch_get_main_queue(),^{const char *k="SBCoverSheetSlidingViewController";nhook(k,"_presentGestureBeganWithGestureRecognizer:",n_pb,&o_pb);nhook(k,"_dismissGestureBeganWithGestureRecognizer:",n_db,&o_db);nhook(k,"_positionSubviewsForContentFrame:forPresentationValue:",n_ps,&o_ps); nhook(k,"_commitTransitionToAppeared:animated:",n_cm,&o_cm);NG("ready");});}
 diff --git a/tools/ios27/s9plus/qo.m b/tools/ios27/s9plus/qo.m
 new file mode 100644
-index 00000000..9ede6a43
+index 00000000..59269fae
 --- /dev/null
 +++ b/tools/ios27/s9plus/qo.m
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,134 @@
 +// qo.dylib: an app opens at once. SpringBoard needs about 250 ms of its main thread before its own zoom starts; the zoom shown here is given to the compositor (another process) in the tap itself, with the app's last picture,
 +// and runs by itself while SpringBoard works underneath. Taken away when the real transition has ended.
 +#import <UIKit/UIKit.h>
@@ -5860,8 +5861,9 @@ index 00000000..9ede6a43
 +	}@catch(NSException *e){LG("picture: %s",e.reason.UTF8String);return nil;}}
 +static NSString *bid(id iv){@try{id ic=OB(iv,"icon");return [ic respondsToSelector:S("applicationBundleID")]?OB(ic,"applicationBundleID"):nil;}@catch(NSException *e){return nil;}}
 +static NSString *key(NSString *b,NSInteger st){return [NSString stringWithFormat:@"%@/%ld",b,(long)st];}
-+static void load(UIView *iv){NSString *b=bid(iv);if(!b||!app(b))return;NSInteger st=UIScreen.mainScreen.traitCollection.userInterfaceStyle;CGSize z=UIScreen.mainScreen.bounds.size;NSString *k=key(b,st);
++static void load_of(NSString *b){if(!b||!app(b))return;NSInteger st=UIScreen.mainScreen.traitCollection.userInterfaceStyle;CGSize z=UIScreen.mainScreen.bounds.size;NSString *k=key(b,st);
 +	dispatch_async(q,^{double t=CACurrentMediaTime();UIImage *i=picture(b,st,z);if(!i)i=(id)NSNull.null;else{UIImage *d=[i imageByPreparingForDisplay];if(d)i=d;}[pics setObject:i forKey:k];LG("picture of %s %s in %.1f ms",b.UTF8String,i==(id)NSNull.null?"none":"ready",(CACurrentMediaTime()-t)*1e3);});}
++static void load(UIView *iv){load_of(bid(iv));}
 +static void gone(const char *why,double fade){if(!clip)return;CALayer *c=clip;UIWindow *w=win;clip=nil;opening=nil;expect=NO;unsigned g=++gen;LG("away: %s",why);
 +	if(fade<=0){w.hidden=YES;[c removeFromSuperlayer];return;}
 +	[CATransaction begin];[CATransaction setCompletionBlock:^{[c removeFromSuperlayer];if(g==gen)w.hidden=YES;}];
@@ -5933,6 +5935,11 @@ index 00000000..9ede6a43
 +	LG("opening %s (%s), options %s",b.UTF8String,object_getClassName(a),[[d.allKeys componentsJoinedByString:@" "] UTF8String]);
 +	if(access("/private/var/db/qo.off",0)&&![d[@"__ActivateSuspended"] boolValue])@try{used(b);lasttap=CACurrentMediaTime();start_plain(b);}@catch(NSException *e){LG("plain: %s",e.reason.UTF8String);}
 +	o_ho(s,c,a,op,st,org,res);LG("opening returned");}
++/* a touch on a notification: iOS works for some 0.3 s before it asks for the application */
++static void(*o_nv)(id,SEL,BOOL);static void n_nv(id s,SEL c,BOOL y){o_nv(s,c,y);@try{id r=OB(s,"notificationRequest");if([r respondsToSelector:S("sectionIdentifier")])load_of(OB(r,"sectionIdentifier"));}@catch(NSException *e){}}
++static void(*o_nt)(id,SEL,id);
++static void n_nt(id s,SEL c,id v){if(access("/private/var/db/qo.off",0))@try{id r=OB(s,"notificationRequest");NSString *b=[r respondsToSelector:S("sectionIdentifier")]?OB(r,"sectionIdentifier"):nil;id d=[r respondsToSelector:S("defaultAction")]?OB(r,"defaultAction"):nil;
++	LG("notification of %s touched%s",b.UTF8String?:"?",d?"":", no action");if(d)start_plain(b);}@catch(NSException *e){LG("notification: %s",e.reason.UTF8String);}o_nt(s,c,v);LG("notification returned");}
 +/* hidden behind the picture, SpringBoard's own zoom need not take its time */
 +static double(*o_resp)(id,SEL),(*o_tresp)(id,SEL);static double n_resp(id s,SEL c){double v=o_resp(s,c);return clip&&v>.06?.06:v;}static double n_tresp(id s,SEL c){double v=o_tresp(s,c);return clip&&v>.06?.06:v;}
 +/* after a start nothing runs yet and a first opening takes seconds: the apps opened most are started asleep, one at a time, while the phone is otherwise quiet (off: /private/var/db/prewarm.off) */
@@ -5952,7 +5959,7 @@ index 00000000..9ede6a43
 +	pics=[NSCache new];pics.countLimit=5;q=dispatch_queue_create("qo",dispatch_queue_attr_make_with_qos_class(0,QOS_CLASS_USER_INITIATED,0));
 +	dispatch_async(dispatch_get_main_queue(),^{
 +		hook("SBHIconManager","launchFromIconView:withActions:modifierFlags:",n_launch,&o_launch);hook("SBIconView","touchesBegan:withEvent:",n_tb,&o_tb);
-+		hook("SBLayoutStateTransitionCoordinator","endTransitionWithError:",n_end,&o_end);hook("SBLayoutStateTransitionCoordinator","beginTransitionForWorkspaceTransaction:",n_begin,&o_begin);hook("SBFFluidBehaviorSettings","response",n_resp,&o_resp);hook("SBFFluidBehaviorSettings","_effectiveTrackingResponse",n_tresp,&o_tresp);hook("SBMainWorkspace","systemService:handleOpenApplicationRequest:withCompletion:",n_hr,&o_hr);hook("SBMainWorkspace","_handleOpenApplicationRequest:options:activationSettings:origin:withResult:",n_ho,&o_ho);LG("ready");dispatch_after(dispatch_time(DISPATCH_TIME_NOW,40*NSEC_PER_SEC),dispatch_get_main_queue(),^{prewarm_start();});});}
++		hook("SBLayoutStateTransitionCoordinator","endTransitionWithError:",n_end,&o_end);hook("SBLayoutStateTransitionCoordinator","beginTransitionForWorkspaceTransaction:",n_begin,&o_begin);hook("SBFFluidBehaviorSettings","response",n_resp,&o_resp);hook("SBFFluidBehaviorSettings","_effectiveTrackingResponse",n_tresp,&o_tresp);hook("SBMainWorkspace","systemService:handleOpenApplicationRequest:withCompletion:",n_hr,&o_hr);hook("SBMainWorkspace","_handleOpenApplicationRequest:options:activationSettings:origin:withResult:",n_ho,&o_ho);hook("NCNotificationShortLookViewController","_handleTapOnView:",n_nt,&o_nt);hook("NCNotificationShortLookViewController","viewDidAppear:",n_nv,&o_nv);LG("ready");dispatch_after(dispatch_time(DISPATCH_TIME_NOW,40*NSEC_PER_SEC),dispatch_get_main_queue(),^{prewarm_start();});});}
 diff --git a/tools/ios27/s9plus/s9sb.m b/tools/ios27/s9plus/s9sb.m
 new file mode 100644
 index 00000000..37fafb40

@@ -110,4 +110,7 @@
 - The app test ran for 25 minutes: 31 rounds, no app crash and no restarted process. Seven of those rounds do not count, because the USB question covered the screen.
 - **The USB question no longer comes back by itself.** The computer had set the link up again, and the phone took that for an unplugged cable. The answer is now kept until the port loses power. After a forced link restart the phone did not ask again. Pulling the cable out and putting it back was not tried with this change.
 - The App Store's catalogue loads again. Apple's server had refused it for part of the day, after too many requests from the tests.
+- **Apps open at once from a notification banner too.** The app's picture was on screen 10 ms after the finger left the banner, in one timed run; it was 96 ms. Opening from the lock screen or the notification list still takes iOS's own time.
+- **Notifications are readable with Liquid Glass off.** Banners and the notification list still had the clear glass, and the widgets behind them showed through. They now have a flat, darker blur. Seen in the dark theme only.
+- After a restart with these two changes, the app test ran six more rounds with no app crash and no restarted process.
 - The kernel compiles from these patches. That exact build was not installed.

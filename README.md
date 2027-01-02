@@ -23,6 +23,7 @@ Tested on one phone, with builds up to 2 January 2027.
 | Reading text in pictures | Works on the processors, slowly: 2 to 7 s for a picture. Needs one file from the iOS simulator on your Mac |
 | Video playback | Hardware decoding, used by YouTube in Safari |
 | Apps | 47 Apple apps opened one by one. IPA files install, and Remove App deletes them |
+| Notifications | Banners and the notification list work, tested with local notifications. Push notifications from the internet do not work yet |
 | Files over USB | The phone asks "Charge only" or "Transfer files". With the second, a computer sees a 512 MB disk. An IPA copied to it can be installed |
 | App Store | The catalogue loads. Signing in and downloading are not tested |
 | Bluetooth | Turns on and off, and finds devices. Pairing and audio are not tested |
