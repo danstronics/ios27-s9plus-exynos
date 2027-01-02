@@ -4086,7 +4086,7 @@ index 00000000..f41288a3
 +	dispatch_async(dispatch_get_main_queue(),^{const char *k="SBCoverSheetSlidingViewController";nhook(k,"_presentGestureBeganWithGestureRecognizer:",n_pb,&o_pb);nhook(k,"_dismissGestureBeganWithGestureRecognizer:",n_db,&o_db);nhook(k,"_positionSubviewsForContentFrame:forPresentationValue:",n_ps,&o_ps); nhook(k,"_commitTransitionToAppeared:animated:",n_cm,&o_cm);NG("ready");});}
 diff --git a/tools/ios27/s9plus/qo.m b/tools/ios27/s9plus/qo.m
 new file mode 100644
-index 00000000..8f13ef53
+index 00000000..ac0ea4db
 --- /dev/null
 +++ b/tools/ios27/s9plus/qo.m
 @@ -0,0 +1,92 @@
@@ -4125,7 +4125,7 @@ index 00000000..8f13ef53
 +	}@catch(NSException *e){LG("picture: %s",e.reason.UTF8String);return nil;}}
 +static NSString *bid(id iv){@try{id ic=OB(iv,"icon");return [ic respondsToSelector:S("applicationBundleID")]?OB(ic,"applicationBundleID"):nil;}@catch(NSException *e){return nil;}}
 +static NSString *key(NSString *b,NSInteger st){return [NSString stringWithFormat:@"%@/%ld",b,(long)st];}
-+static void load(UIView *iv){NSString *b=bid(iv);if(!b)return;NSInteger st=UIScreen.mainScreen.traitCollection.userInterfaceStyle;CGSize z=UIScreen.mainScreen.bounds.size;NSString *k=key(b,st);
++static void load(UIView *iv){NSString *b=bid(iv);if(!b||!app(b))return;NSInteger st=UIScreen.mainScreen.traitCollection.userInterfaceStyle;CGSize z=UIScreen.mainScreen.bounds.size;NSString *k=key(b,st);
 +	dispatch_async(q,^{double t=CACurrentMediaTime();UIImage *i=picture(b,st,z);if(!i)i=(id)NSNull.null;else{UIImage *d=[i imageByPreparingForDisplay];if(d)i=d;}[pics setObject:i forKey:k];LG("picture of %s %s in %.1f ms",b.UTF8String,i==(id)NSNull.null?"none":"ready",(CACurrentMediaTime()-t)*1e3);});}
 +static void gone(const char *why,double fade){if(!clip)return;CALayer *c=clip;UIWindow *w=win;clip=nil;opening=nil;unsigned g=++gen;LG("away: %s",why);
 +	if(fade<=0){w.hidden=YES;[c removeFromSuperlayer];return;}
@@ -4178,7 +4178,7 @@ index 00000000..8f13ef53
 +	NSMutableArray *l=[[d keysSortedByValueUsingComparator:^(id a,id b){return [b compare:a];}] mutableCopy];for(NSString *b in @[@"com.apple.MobileSMS",@"com.apple.mobilesafari",@"com.apple.mobilephone",@"com.apple.Preferences",@"com.apple.mobileslideshow",@"com.apple.AppStore"])if(![l containsObject:b])[l addObject:b];
 +	if(l.count>8)[l removeObjectsInRange:NSMakeRange(8,l.count-8)];prewarm(l);}
 +__attribute__((constructor)) static void start(void){lg=fopen("/private/var/local/oslog/qo.log","a");if(lg)setvbuf(lg,0,_IOLBF,0);T0=CACurrentMediaTime();
-+	pics=[NSCache new];pics.countLimit=3;q=dispatch_queue_create("qo",dispatch_queue_attr_make_with_qos_class(0,QOS_CLASS_USER_INITIATED,0));
++	pics=[NSCache new];pics.countLimit=5;q=dispatch_queue_create("qo",dispatch_queue_attr_make_with_qos_class(0,QOS_CLASS_USER_INITIATED,0));
 +	dispatch_async(dispatch_get_main_queue(),^{
 +		hook("SBHIconManager","launchFromIconView:withActions:modifierFlags:",n_launch,&o_launch);hook("SBIconView","touchesBegan:withEvent:",n_tb,&o_tb);
 +		hook("SBLayoutStateTransitionCoordinator","endTransitionWithError:",n_end,&o_end);hook("SBLayoutStateTransitionCoordinator","beginTransitionForWorkspaceTransaction:",n_begin,&o_begin);hook("SBFFluidBehaviorSettings","response",n_resp,&o_resp);hook("SBFFluidBehaviorSettings","_effectiveTrackingResponse",n_tresp,&o_tresp);LG("ready");dispatch_after(dispatch_time(DISPATCH_TIME_NOW,40*NSEC_PER_SEC),dispatch_get_main_queue(),^{prewarm_start();});});}

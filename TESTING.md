@@ -62,7 +62,7 @@
 ## Added on 2 January 2027, midday
 
 - **Things move as soon as they are touched.** SpringBoard and the apps need 0.3 to 0.8 s of CPU time before their own animation starts. The window server is a separate process, so it can already move a ready picture in that time.
-  - *Opening an app* (`qo.m`): the app's last picture grows out of the icon 4 to 9 ms after the tap is recognised. Before, nothing moved for about 300 ms.
+  - *Opening an app* (`qo.m`): the app's last picture grows out of the icon 4 to 9 ms after the tap is recognised. Before, nothing moved for about 300 ms. It works from the Home screen, the dock and the App Library, not from Search, notifications or links.
   - *Notification shade* (`nq.m`): its last picture follows the finger from the first frame; a small thread reads the finger from the kernel (`kern.hakios.finger`). The real shade replaces it when both are at the same place. Short pulls that go back, quick flicks and pulls over an app were checked frame by frame. The clock in the picture can be a few minutes old for about half a second.
   - *Keyboard* (`kb.m`): a picture of the same keyboard slides up 7 to 30 ms after the field is tapped, and the real one is ready after about 370 ms instead of 790 to 1030 ms. It is not active in Safari and Photos. Keys touched while only the picture is there are ignored.
   - Turn them off with empty files: `/private/var/db/qo.off`, `nq.off`, `ko.off`.
