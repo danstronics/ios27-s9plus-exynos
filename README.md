@@ -55,7 +55,7 @@ Opening Control Centre takes 16.7 ms per frame. 13% of its frames were slow with
 - Photos has a few pauses of 70 to 100 ms.
 - Weather is the slowest app. One CPU core is busy the whole time it scrolls.
 - Control Centre pulled down quickly starts about 0.14 s after the finger touches (it was 0.24 s).
-- Apps, the notification shade and the keyboard start to move at once. iOS needs 0.3 to 0.8 s of CPU time before its own animation starts on this phone, so the last picture of the app, shade or keyboard moves first, and the real one takes its place when it is ready. The keyboard part is not active in Safari and Photos. The shade and app parts are not active in landscape.
+- Apps, the notification shade and the keyboard start to move at once. iOS needs 0.3 to 0.8 s of CPU time before its own animation starts on this phone, so the last picture of the app, shade or keyboard moves first, and the real one takes its place when it is ready. The keyboard part is not active in Photos. The shade and app parts are not active in landscape.
 - When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
 
 ## looksmgr

@@ -1,3 +1,25 @@
+diff --git a/bsd/dev/a5xelte_keys.c b/bsd/dev/a5xelte_keys.c
+index 4112983..4e7c90c 100644
+--- a/bsd/dev/a5xelte_keys.c
++++ b/bsd/dev/a5xelte_keys.c
+@@ -93,6 +93,17 @@ a5_keys_sample(void)
+ static const uint8_t a5_key_pins[4] = {7, 0, 1, 5};
+ #endif
+ 
++/* fa171: whether a key (sweet_hid_key()'s order) is held now */
++int a5xelte_key_down(int key);
++int
++a5xelte_key_down(int key)
++{
++	if (!a5_alive || key < 0 || key > 3) {
++		return 0;
++	}
++	return !(a5_keys_sample() & (1u << a5_key_pins[key]));
++}
++
+ static void
+ a5_keys_thread(void *arg, wait_result_t result)
+ {
 diff --git a/bsd/dev/herolte_ufs.c b/bsd/dev/herolte_ufs.c
 index 6cb8662..129c991 100644
 --- a/bsd/dev/herolte_ufs.c
@@ -128,6 +150,22 @@ index 6cb8662..129c991 100644
  		buf_seterror(bp, error);
  	}
  	buf_biodone(bp);
+diff --git a/bsd/dev/starlte_gpu.c b/bsd/dev/starlte_gpu.c
+index e185dcd..9894456 100644
+--- a/bsd/dev/starlte_gpu.c
++++ b/bsd/dev/starlte_gpu.c
+@@ -2972,6 +2972,11 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_tm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
+     sgu_knob_sysctl, "I", "time each app chain's parts, a ten-second line (0 off)");
+ extern uint32_t sbm_prof;
+ extern uint32_t sbm_own;
++extern uint32_t sweet_surf_gpuwait, sweet_surf_gpuwaited, sweet_surf_gpulate, sweet_surf_gpuwait_us;
++SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_gpuwait, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_surf_gpuwait, 0, "most ms the lock of a surface waits for another process's GPU work (0 off)");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_gpuwaited, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_surf_gpuwaited, 0, "locks that waited");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_gpulate, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_surf_gpulate, 0, "of these, given up");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_gpuwait_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_surf_gpuwait_us, 0, "us waited in all");
+ SYSCTL_UINT(_kern_hakios, OID_AUTO, sbm_own, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sbm_own, 0, "a client's idle wait: 1 its own chains, 0 every client's");
+ SYSCTL_UINT(_kern_hakios, OID_AUTO, sbm_prof, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sbm_prof, 0, "who waits for the GPU");
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_busyspin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sgu_busyspin, 50,
 diff --git a/bsd/dev/starlte_haptic.c b/bsd/dev/starlte_haptic.c
 index 84a7a41..103ab01 100644
 --- a/bsd/dev/starlte_haptic.c
@@ -219,10 +257,17 @@ index 2b538c8..7a7b0df 100644
 +extern uint64_t sweet_hid_finger;
 +SYSCTL_QUAD(_kern_hakios, OID_AUTO, finger, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_hid_finger, "the last touch event");
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 604d137..56783a1 100644
+index 604d137..2b2a21e 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6912,6 +6912,49 @@ sweet_exec_inject_init(void)
+@@ -6906,12 +6906,97 @@ sweet_exec_inject_init(void)
+ 		int kb = 1;
+ 		(void)PE_parse_boot_argn("kbmemo", &kb, sizeof(kb));
+ 		if (kb && sweet_exec_inject[0] != 0) {
+-			strlcat(sweet_exec_inject, ";/usr/lib/kb.dylib @bundle -SpringBoard -MobileSafari -Photos -com.apple.WebKit.WebContent -com.apple.WebKit.GPU -IDSBlastDoorService", sizeof(sweet_exec_inject));
++			strlcat(sweet_exec_inject, ";/usr/lib/kb.dylib @bundle -SpringBoard -PhotosPicker -Photos -com.apple.WebKit.WebContent -com.apple.WebKit.GPU -IDSBlastDoorService", sizeof(sweet_exec_inject));
+ 		}
+ 	}
  }
  STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_exec_inject_init);
  
@@ -269,10 +314,81 @@ index 604d137..56783a1 100644
 +	return false;
 +}
 +
++/* fa171: the safe start, without our interface libraries */
++extern int a5xelte_key_down(int key);
++SYSCTL_DECL(_kern_hakios);
++static int sweet_safemode, sweet_sb_starts;
++SYSCTL_INT(_kern_hakios, OID_AUTO, safemode, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_safemode, 0,
++    "1: Volume Down was held, 2: SpringBoard restarted again and again: no s9sb and kb libraries");
++SYSCTL_INT(_kern_hakios, OID_AUTO, sb_starts, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_sb_starts, 0, "SpringBoard's starts since the phone's");
++
++static void
++sweet_safe_look(struct image_params *imgp)
++{
++	static int last;
++	static uint64_t first;
++	uint64_t now, ns;
++	int pid = proc_pid(vfs_context_proc(imgp->ip_vfs_context));
++
++	if (pid == last) {      /* (an exec that is tried again) */
++		return;
++	}
++	last = pid;
++	now = mach_absolute_time();
++	if (sweet_sb_starts++ == 0) {
++		first = now;
++	}
++	absolutetime_to_nanoseconds(now - first, &ns);
++	if (sweet_safemode == 0) {
++		if (a5xelte_key_down(2)) {
++			sweet_safemode = 1;
++		} else if (sweet_sb_starts == 3 && ns < 180ULL * NSEC_PER_SEC) {
++			sweet_safemode = 2;
++		}
++	}
++	printf("HAKIOS SAFE: SpringBoard start %d, %llu s after the first, safe mode %d\n", sweet_sb_starts, ns / NSEC_PER_SEC, sweet_safemode);
++}
++
++static bool
++sweet_safe_skips(const char *lib, size_t len)
++{
++	return sweet_safemode != 0 && ((len == 19 && strncmp(lib, "/usr/lib/s9sb.dylib", 19) == 0) ||
++	       (len == 17 && strncmp(lib, "/usr/lib/kb.dylib", 17) == 0));
++}
++
  /* whether an executable's path is inside an .app, .appex or .xpc bundle (a directory of that name above it) */
  static bool
  sweet_exec_in_bundle(const char *path)
-@@ -7327,6 +7370,22 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7065,6 +7150,9 @@ sweet_compat_append_rules(struct image_params *imgp, const char *name,
+ 		}
+ 		const char *lib = kRules[i].dylib;
+ 		size_t liblen = strlen(lib);
++		if (sweet_safe_skips(lib, liblen)) {
++			continue;
++		}
+ 		if (*any_p && sweet_compat_env_has_lib(env, lib, liblen)) {
+ 			continue;
+ 		}
+@@ -7099,6 +7187,9 @@ sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 	name = strrchr(path, '/');
+ 	name = name != NULL ? name + 1 : path;
+ 	namelen = strlen(name);
++	if (namelen == 11 && strcmp(name, "SpringBoard") == 0) {
++		sweet_safe_look(imgp);
++	}
+ 	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
+ 	while (*p != 0) {
+ 		const char *library;
+@@ -7135,7 +7226,7 @@ sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 				matched = true;
+ 			}
+ 		}
+-		if (matched && !denied && liblen != 0 && used + 1 + liblen < size) {
++		if (matched && !denied && liblen != 0 && !sweet_safe_skips(library, liblen) && used + 1 + liblen < size) {
+ 			if (any) {
+ 				env[used++] = ':';
+ 			}
+@@ -7327,6 +7418,22 @@ exec_extract_strings(struct image_params *imgp)
  	}
  
  #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
@@ -355,6 +471,196 @@ index 7ae2f39..4adda66 100644
  	}
  
  	if ((io_size > SPLIT_PAGEIN_MAX_IOSIZE) && vnode_isonssd(vp) && split_pgin) {
+diff --git a/iokit/Kernel/arm/StarbiteMali.cpp b/iokit/Kernel/arm/StarbiteMali.cpp
+index 09eac9a..d77c912 100644
+--- a/iokit/Kernel/arm/StarbiteMali.cpp
++++ b/iokit/Kernel/arm/StarbiteMali.cpp
+@@ -109,6 +109,7 @@ enum {
+ 	 * fence is a number and a wait on it ends when its own chain has: WAIT_IDLE ends only when every client's have.
+ 	 */
+ 	SBM_SUBMIT_SEQ = 0x107, SBM_WAIT_SEQ = 0x108,
++	SBM_SURFACE_DRAWS = 0x109,      /* fa169: { IOSurface id, 1 a command buffer begins drawing into it, 0 it has ended } */
+ };
+ 
+ #define SBM_MAX_BOS     8192u
+@@ -493,6 +494,9 @@ class StarbiteMaliUserClient : public IOUserClient {
+ 	uint64_t fLastSeq = 0;                  /* the last chain this client queued (0: none, or not queued by number) */
+ 	uint64_t fBufferPages = 0;              /* buffers of its own (CREATE_BO), 4 KiB pages: for the per-client cap */
+ 	void markBOs(uint64_t list, uint32_t count, uint64_t seq);
++	struct { SweetSurface *s; uint32_t n; } fDraws[64] = {};        /* surfaces its command buffers draw into now */
++	IOReturn surfaceDraws(uint32_t id, bool up);
++	void dropDraws(void);
+ 
+ 	IOReturn createBO(sbm_create_bo *a);
+ 	IOReturn importSurface(sbm_surface *a);
+@@ -1053,6 +1057,44 @@ StarbiteMaliUserClient::mmapBO(sbm_mmap_bo *a)
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++StarbiteMaliUserClient::surfaceDraws(uint32_t id, bool up)
++{
++	int room = -1;
++	for (int i = 0; i < 64; i++) {
++		if (fDraws[i].s == NULL) {
++			room = room < 0 ? i : room;
++		} else if (fDraws[i].s->id == id) {
++			sweet_surface_gpu_draws(fDraws[i].s, up, fTask);
++			fDraws[i].n += up ? 1u : ~0u;
++			if (fDraws[i].n == 0) {
++				OSSafeReleaseNULL(fDraws[i].s);
++			}
++			return kIOReturnSuccess;
++		}
++	}
++	SweetSurface *s = up && room >= 0 ? sweet_surface_copy(id) : NULL;
++	if (s == NULL) {
++		return up ? kIOReturnNoResources : kIOReturnNotFound;
++	}
++	fDraws[room].s = s;
++	fDraws[room].n = 1;
++	sweet_surface_gpu_draws(s, true, fTask);
++	return kIOReturnSuccess;
++}
++
++/* the client goes: what it was drawing is as done as it will be */
++void
++StarbiteMaliUserClient::dropDraws(void)
++{
++	for (int i = 0; i < 64; i++) {
++		for (; fDraws[i].s != NULL && fDraws[i].n != 0; fDraws[i].n--) {
++			sweet_surface_gpu_draws(fDraws[i].s, false, fTask);
++		}
++		OSSafeReleaseNULL(fDraws[i].s);
++	}
++}
++
+ IOReturn
+ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments *args)
+ {
+@@ -1072,6 +1114,7 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
+ 		int64_t timeout;
+ 		uint32_t flag;
+ 		sbm_wait_seq waitseq;
++		struct { uint32_t id, up; } draws;
+ 	} u;
+ 	size_t want;
+ 	switch (selector) {
+@@ -1091,6 +1134,7 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
+ 	case SBM_WAIT_IDLE: want = sizeof(u.timeout); break;
+ 	case SBM_SUBMIT_SEQ: want = sizeof(u.submit); break;
+ 	case SBM_WAIT_SEQ: want = sizeof(u.waitseq); break;
++	case SBM_SURFACE_DRAWS: want = sizeof(u.draws); break;
+ 	default:
+ 		return kIOReturnUnsupported;
+ 	}
+@@ -1182,6 +1226,9 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
+ 		ret = err == 0 ? kIOReturnSuccess : err == ETIMEDOUT ? kIOReturnTimeout : kIOReturnIOError;
+ 		break;
+ 	}
++	case SBM_SURFACE_DRAWS:
++		ret = surfaceDraws(u.draws.id, u.draws.up != 0);
++		break;
+ 	case SBM_ASYNC:
+ 		fAsync = sbm_async_ok && u.flag != 0;
+ 		u.flag = fAsync;
+@@ -1442,6 +1489,7 @@ StarbiteMaliUserClient::clientClose(void)
+ 		IOLog("STARLTE GPU: a closing client's %u buffers kept for good: the wait for the chains timed out 4 times\n", kept);
+ 	}
+ 	fDyingCount = 0;
++	dropDraws();
+ 	IOLockUnlock(fLock);
+ 	terminate();
+ 	return kIOReturnSuccess;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 1e83e2d..7c8c5b6 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1839,14 +1839,59 @@ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+ 	return s;
+ }
+ 
++/* fa169 (see SweetSurface.h): the wait for a picture the GPU is drawing for another process */
++#define kIOSurfaceLockAvoidSync         0x2
++extern "C" {
++uint32_t sweet_surf_gpuwait = 100;      /* most ms; 0: off */
++uint32_t sweet_surf_gpuwaited, sweet_surf_gpulate, sweet_surf_gpuwait_us;
++}
++
++void
++sweet_surface_gpu_draws(SweetSurface *s, bool up, task_t task)
++{
++	if (up) {
++		s->gpuTask = task;
++		OSIncrementAtomic(&s->gpuDraws);
++	} else if (OSDecrementAtomic(&s->gpuDraws) == 1) {
++		thread_wakeup((event_t)&s->gpuDraws);
++	}
++}
++
++static void
++sweet_surface_gpu_wait(SweetSurface *s)
++{
++	if (sweet_surf_gpuwait == 0 || s->gpuDraws <= 0 || s->gpuTask == current_task()) {
++		return;
++	}
++	uint64_t t0 = mach_absolute_time(), end, now, ns;
++	clock_interval_to_deadline(sweet_surf_gpuwait > 1000 ? 1000 : sweet_surf_gpuwait, NSEC_PER_MSEC, &end);
++	OSIncrementAtomic((volatile SInt32 *)&sweet_surf_gpuwaited);
++	while (s->gpuDraws > 0 && (now = mach_absolute_time()) < end) {
++		assert_wait_deadline((event_t)&s->gpuDraws, THREAD_UNINT, end);
++		if (s->gpuDraws <= 0) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	if (s->gpuDraws > 0) {
++		OSIncrementAtomic((volatile SInt32 *)&sweet_surf_gpulate);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	OSAddAtomic((SInt32)(ns / 1000), (volatile SInt32 *)&sweet_surf_gpuwait_us);
++}
++
+ IOReturn
+-IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
++IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+     void *, void *, void *)
+ {
+ 	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (((uintptr_t)options & kIOSurfaceLockAvoidSync) == 0) {
++		sweet_surface_gpu_wait(s);
++	}
+ 	sweet_surface_resnap(s, "lock");
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 7a67859..5b2d75e 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -47,6 +47,9 @@ public:
+ 	task_t                    snapTask;
+ 	uint64_t                  snapAddress, snapSize;
+ 	uint32_t                  snapLead, snapLooks, snapChanges;
++	/* fa169: command buffers drawing into it now, and whose the last one was */
++	volatile SInt32           gpuDraws;
++	volatile task_t           gpuTask;
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -55,6 +58,9 @@ public:
+ 	uintptr_t kernelAddress();
+ };
+ 
++/* fa169: a command buffer of `task` begins (up) or has ended drawing into the surface */
++void sweet_surface_gpu_draws(SweetSurface *s, bool up, task_t task);
++
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
+ 
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
 index 2305a73..643f53f 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
