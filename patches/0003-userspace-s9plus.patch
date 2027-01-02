@@ -33,6 +33,1441 @@ index 00000000..39be73b6
 +#define HAKIOS_ENC_FRAME        _IOWR('E', 0x31, struct hakios_enc_frame)
 +#define HAKIOS_ENC_CLOSE        _IO('E', 0x32)
 +#endif
+diff --git a/drivers/usb/hakios.exynos_usb.c b/drivers/usb/hakios.exynos_usb.c
+index 7a67f688..dce8e850 100644
+--- a/drivers/usb/hakios.exynos_usb.c
++++ b/drivers/usb/hakios.exynos_usb.c
+@@ -63,6 +63,7 @@
+ #include <mach/mach_types.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <sys/hakios.exynos_acpm.h>
+ #include <sys/hakios.exynos_soc.h>
+@@ -132,6 +133,9 @@
+ #define  HSP_EN_UTMISUSPEND     (1u << 9)
+ #define  HSP_COMMONONN          (1u << 8)
+ #define HSP_TUNE                0x58u
++/* tx_vref d, tx_rise 1, tx_res 3, tx_pre_emp 3, rx_sqrx 4, compdis 3 */
++#define  HSP_TUNE_MASK          (0xfu << 28 | 3u << 24 | 3u << 21 | 3u << 18 | 7u << 8 | 7u)
++#define  HSP_TUNE_S9PLUS        (0xdu << 28 | 1u << 24 | 3u << 21 | 3u << 18 | 4u << 8 | 3u)
+ #define HSP_TEST                0x5Cu
+ #define  HSP_TEST_SIDDQ         (1u << 24)
+ #define  HSP_TEST_LINESTATE(v)  (((v) >> 20) & 3u)
+@@ -343,6 +347,8 @@ exynos_phy_on(usb_glue_say_t say, uint32_t flags)
+ 	change(say, "i", "LINK_CTRL", LINK_CTRL, LC_BUS_FILTER_BYPASS, 0);                     /* i */
+ 	change(say, "i", "UTMI", UTMI, UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID, 0);
+ 	change(say, "i", "HSP", HSP, HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT, 0);
++	wr(usbcon, HSP_TUNE, (rd(usbcon, HSP_TUNE) & ~HSP_TUNE_MASK) | HSP_TUNE_S9PLUS);        /* the device tree's hs_tune, device mode */
++	say("usb: exynos9810: 2i: HSP_TUNE %08x\n", rd(usbcon, HSP_TUNE));
+ 	change(say, "j", "LINK_PORT", LINK_PORT, LP_SEL_OCD_U3 | LP_SEL_OCD_U2, 0);            /* j */
+ 	change(say, "l", "LINK_CTRL", LINK_CTRL, LC_PIPE3_FORCE_EN | LC_FORCE_RX_ELEC_IDLE, LC_FORCE_PHY_STATUS);   /* l */
+ 	change(say, "l", "COMBO_PMA_CTRL", COMBO_PMA_CTRL, PMA_LOW_PWRN, 0);
+@@ -350,6 +356,21 @@ exynos_phy_on(usb_glue_say_t say, uint32_t flags)
+ 	return 0;
+ }
+ 
++SYSCTL_DECL(_kern_hakios);
++static int
++hstune_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	uint32_t v = mapped ? rd(usbcon, HSP_TUNE) : 0;
++	int e = sysctl_handle_int(oidp, &v, 0, req);
++
++	if (e == 0 && req->newptr != USER_ADDR_NULL && mapped) {
++		wr(usbcon, HSP_TUNE, v);
++	}
++	return e;
++}
++SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_hstune, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, 0, 0, hstune_sysctl, "IU", "HSP_TUNE");
++
+ static void
+ exynos_phy_state(char *out, unsigned size)
+ {
+diff --git a/drivers/usb/hakios.usb_acm.h b/drivers/usb/hakios.usb_acm.h
+index cbdeee6f..43fd2de3 100644
+--- a/drivers/usb/hakios.usb_acm.h
++++ b/drivers/usb/hakios.usb_acm.h
+@@ -1,6 +1,6 @@
+ /*
+  * A USB CDC-ACM function's descriptors and its control requests, as plain C: what the USB gadget driver
+- * (drivers/usb/hakios.dwc3.c) answers a host with, and what tools/usb_acm_test.c checks on the build machine
++ * (drivers/usb/dwc3) answers a host with, and what tools/usb_acm_test.c checks on the build machine
+  * (tools/usb-acm-test.sh) by playing the requests Linux, macOS and Windows make when a device is plugged in.
+  *
+  * Nothing here touches hardware or the kernel: a setup packet goes in, an answer comes out (data to send, data
+@@ -13,6 +13,10 @@
+  * Linux binds cdc_acm to it (/dev/ttyACM0), macOS AppleUSBCDCACM (/dev/cu.usbmodem*), Windows 10 and later
+  * usbser.sys. Protocol 0 (no AT commands) keeps modem managers from talking to it as a modem.
+  *
++ * With disk set (usb_disk=1) the device has a third interface, of the vendor's class, for the disk a computer serves over the cable
++ * (hakios.usb_disk.h): bulk OUT 0x03 and bulk IN 0x83. Then the class is each interface's, the serial port's two are bound together by an
++ * interface association, and the product number is another one, so that no host takes the one device for the other.
++ *
+  * The identity is pid.codes' test VID/PID (0x1209/0x0001): for development only, never to be shipped.
+  *
+  * Sources: the USB 2.0 specification, chapter 9 (requests, descriptors); the USB CDC 1.2 and PSTN 1.2
+@@ -30,16 +34,21 @@
+ #else
+ #include <string.h>
+ #endif
++#include "hakios.usb_msc.h"   /* the storage function's descriptors and BOT requests, for the usb_msc=1 branches below */
+ 
+ #define USBACM_VID              0x1209  /* pid.codes */
+ #define USBACM_PID              0x0001  /* pid.codes' test PID: development only */
++#define USBACM_PID_DISK         0x0002  /* with the disk */
+ #define USBACM_EP0_MPS          64
+ #define USBACM_EP_OUT           0x01
+ #define USBACM_EP_IN            0x81
+ #define USBACM_EP_NOTIFY        0x82
++#define USBACM_EP_DISK_OUT      0x03
++#define USBACM_EP_DISK_IN       0x83
+ #define USBACM_HS_BULK          512
+ #define USBACM_FS_BULK          64
+ #define USBACM_CONFIG_LEN       67
++#define USBACM_DISK_LEN         (8 + 9 + 7 + 7)
+ #define USBACM_STRINGS          5
+ 
+ /* what the controller is to do with a setup packet */
+@@ -74,7 +83,9 @@ struct usbacm {
+ 	uint8_t         config;
+ 	uint16_t        lines;          /* DTR bit 0, RTS bit 1 */
+ 	uint8_t         line_coding[7]; /* dwDTERate (LE), bCharFormat, bParityType, bDataBits */
+-	uint8_t         halted;         /* bit 0: 0x01, bit 1: 0x81, bit 2: 0x82 */
++	uint8_t         halted;         /* bit 0: 0x01, bit 1: 0x81, bit 2: 0x82, bit 3: 0x03, bit 4: 0x83 */
++	bool            disk;           /* the third interface: set after usbacm_init(), before the link is up */
++	bool            msc;            /* the third interface is a mass storage drop volume (hakios.usb_msc.h) instead */
+ 	uint8_t         out_request;    /* the request whose OUT data stage is under way, 0 if none */
+ 	const char      *strings[USBACM_STRINGS];      /* 1-4 used; ASCII */
+ 	uint8_t         buf[256];       /* answers are built here */
+@@ -131,6 +142,29 @@ usbacm_config_desc(uint8_t *out, bool high_speed, uint8_t type)
+ 	return sizeof(d);
+ }
+ 
++/* the same with the disk's interface: USBACM_CONFIG_LEN + USBACM_DISK_LEN bytes */
++static inline size_t
++usbacm_config_desc_disk(uint8_t *out, bool high_speed, uint8_t type)
++{
++	uint16_t bulk = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK;
++	const uint8_t iad[8] = { 8, 11, 0, 2, 0x02, 0x02, 0x00, 0 };    /* interfaces 0 and 1 are one function: CDC, ACM */
++	const uint8_t disk[USBACM_DISK_LEN - 8] = {
++		9, 4, 2, 0, 2, 0xff, 0x53, 0x01, 0,                     /* interface 2: the vendor's own */
++		7, 5, USBACM_EP_DISK_OUT, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
++		7, 5, USBACM_EP_DISK_IN, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
++	};
++	uint8_t acm[USBACM_CONFIG_LEN];
++
++	(void)usbacm_config_desc(acm, high_speed, type);
++	acm[2] = USBACM_CONFIG_LEN + USBACM_DISK_LEN;
++	acm[4] = 3;
++	memcpy(out, acm, 9);
++	memcpy(out + 9, iad, sizeof(iad));
++	memcpy(out + 9 + sizeof(iad), acm + 9, sizeof(acm) - 9);
++	memcpy(out + sizeof(iad) + sizeof(acm), disk, sizeof(disk));
++	return USBACM_CONFIG_LEN + USBACM_DISK_LEN;
++}
++
+ /* a string descriptor of ASCII text (UTF-16LE), at most cap bytes; its length */
+ static inline size_t
+ usbacm_string_desc(uint8_t *out, size_t cap, const char *ascii)
+@@ -149,7 +183,17 @@ usbacm_string_desc(uint8_t *out, size_t cap, const char *ascii)
+ static inline uint8_t
+ usbacm_ep_bit(uint8_t ep)
+ {
+-	return ep == USBACM_EP_OUT ? 1 : ep == USBACM_EP_IN ? 2 : ep == USBACM_EP_NOTIFY ? 4 : 0;
++	return ep == USBACM_EP_OUT ? 1 : ep == USBACM_EP_IN ? 2 : ep == USBACM_EP_NOTIFY ? 4 :
++	       ep == USBACM_EP_DISK_OUT ? 8 : ep == USBACM_EP_DISK_IN ? 16 : 0;
++}
++
++/* an endpoint the device has as it is */
++static inline uint8_t
++usbacm_has_ep(const struct usbacm *s, uint8_t ep)
++{
++	uint8_t bit = usbacm_ep_bit(ep);
++
++	return bit >= 8 && !(s->disk || s->msc) ? 0 : bit;
+ }
+ 
+ static inline void
+@@ -188,11 +232,11 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
+ 			if (recipient == 0) {
+ 				s->buf[0] = 1;  /* self-powered */
+ 			} else if (recipient == 1) {
+-				if (s->config == 0 || index > 1) {
++				if (s->config == 0 || index > ((s->disk || s->msc) ? 2 : 1)) {
+ 					break;
+ 				}
+ 			} else if (recipient == 2) {
+-				uint8_t bit = usbacm_ep_bit((uint8_t)index);
++				uint8_t bit = usbacm_has_ep(s, (uint8_t)index);
+ 
+ 				if ((index & 0x7f) != 0 && (bit == 0 || s->config == 0)) {
+ 					break;
+@@ -211,7 +255,7 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
+ 			if (recipient == 0 && value == 1) {     /* DEVICE_REMOTE_WAKEUP: not offered, accepted as no-op */
+ 				r->action = USBACM_STATUS;
+ 			} else if (recipient == 2 && value == 0) {  /* ENDPOINT_HALT */
+-				uint8_t bit = usbacm_ep_bit((uint8_t)index);
++				uint8_t bit = usbacm_has_ep(s, (uint8_t)index);
+ 
+ 				if ((index & 0x7f) == 0) {
+ 					r->action = USBACM_STATUS;      /* ep0's halt clears itself */
+@@ -249,17 +293,33 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
+ 			}
+ 			switch (dtype) {
+ 			case 1:
+-				usbacm_in(r, usbacm_device_desc, sizeof(usbacm_device_desc), length);
++				memcpy(s->buf, usbacm_device_desc, sizeof(usbacm_device_desc));
++				if (s->disk) {
++					s->buf[4] = 0xef;       /* the class is each interface's, with associations */
++					s->buf[5] = 0x02;
++					s->buf[6] = 0x01;
++					s->buf[10] = USBACM_PID_DISK & 0xff;
++					s->buf[11] = USBACM_PID_DISK >> 8;
++				} else if (s->msc) {
++					usbmsc_identity_patch(s->buf, USBMSC_PID);   /* the class is each interface's; another identity */
++				}
++				usbacm_in(r, s->buf, sizeof(usbacm_device_desc), length);
+ 				break;
+ 			case 2:
+-			case 7:
++			case 7: {
++				uint8_t acm[USBACM_CONFIG_LEN];
++				size_t m;
++
+ 				if (dindex != 0) {
+ 					break;
+ 				}
+ 				/* 7, other speed: the configuration at the speed this is not running at */
+-				n = usbacm_config_desc(s->buf, dtype == 2 ? s->high_speed : !s->high_speed, dtype);
++				m = usbacm_config_desc(acm, dtype == 2 ? s->high_speed : !s->high_speed, dtype);
++				n = s->msc ? usbmsc_config_desc(s->buf, acm, m, dtype == 2 ? s->high_speed : !s->high_speed, dtype) :
++				    (s->disk ? usbacm_config_desc_disk : usbacm_config_desc)(s->buf, dtype == 2 ? s->high_speed : !s->high_speed, dtype);
+ 				usbacm_in(r, s->buf, n, length);
+ 				break;
++			}
+ 			case 3:
+ 				if (dindex == 0) {
+ 					usbacm_in(r, usbacm_lang_desc, sizeof(usbacm_lang_desc), length);
+@@ -270,7 +330,15 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
+ 				break;
+ 			case 6:
+ 				/* a high-speed capable device answers it at either speed */
+-				usbacm_in(r, usbacm_qualifier_desc, sizeof(usbacm_qualifier_desc), length);
++				memcpy(s->buf, usbacm_qualifier_desc, sizeof(usbacm_qualifier_desc));
++				if (s->disk) {
++					s->buf[4] = 0xef;
++					s->buf[5] = 0x02;
++					s->buf[6] = 0x01;
++				} else if (s->msc) {
++					usbmsc_identity_patch(s->buf, USBMSC_PID);
++				}
++				usbacm_in(r, s->buf, sizeof(usbacm_qualifier_desc), length);
+ 				break;
+ 			default:                        /* BOS (15) and the rest: not had */
+ 				break;
+@@ -295,14 +363,14 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
+ 			r->action = USBACM_STATUS;
+ 			break;
+ 		case 0x0a:                      /* GET_INTERFACE */
+-			if (!in || recipient != 1 || s->config == 0 || index > 1 || length < 1) {
++			if (!in || recipient != 1 || s->config == 0 || index > ((s->disk || s->msc) ? 2 : 1) || length < 1) {
+ 				break;
+ 			}
+ 			s->buf[0] = 0;
+ 			usbacm_in(r, s->buf, 1, length);
+ 			break;
+ 		case 0x0b:                      /* SET_INTERFACE: alternate 0 only */
+-			if (in || recipient != 1 || s->config == 0 || index > 1 || value != 0 || length != 0) {
++			if (in || recipient != 1 || s->config == 0 || index > ((s->disk || s->msc) ? 2 : 1) || value != 0 || length != 0) {
+ 				break;
+ 			}
+ 			r->action = USBACM_STATUS;
+@@ -349,6 +417,25 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
+ 			break;
+ 		}
+ 	}
++
++	if (r->action == USBACM_STALL && s->msc && (type & 0x60) == 0x20 && recipient == 1) {   /* Bulk-Only's own: class, to an interface -- wIndex says 2 */
++		uint8_t lun = 0;
++
++		switch (usbmsc_class_setup(p, &lun)) {
++		case MSC_CLASS_IN:
++			s->buf[0] = lun;
++			usbacm_in(r, s->buf, 1, length);
++			break;
++		case MSC_CLASS_STATUS:
++			r->action = USBACM_STATUS;
++			break;
++		case MSC_CLASS_STALL:
++			r->action = USBACM_STALL;
++			break;
++		default:
++			break;
++		}
++	}
+ 	return r->action;
+ }
+ 
+diff --git a/drivers/usb/hakios.usb_msc.h b/drivers/usb/hakios.usb_msc.h
+new file mode 100644
+index 00000000..0dad6ad3
+--- /dev/null
++++ b/drivers/usb/hakios.usb_msc.h
+@@ -0,0 +1,638 @@
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * hakios.usb_msc.h: the USB Mass Storage Bulk-Only Transport function's descriptors, its command/status wrappers, the
++ * SCSI command set, and the pure logic that answers them. drivers/usb/function/hakios.usb_msc.c runs this on the
++ * controller's bulk endpoints; tools/usb_msc_test.c checks it on the build machine by playing the computer, with no
++ * controller in sight.
++ *
++ * The device takes a third interface beside the serial port (hakios.usb_acm.h): class 08 (mass storage), subclass 06
++ * (SCSI transparent command set), protocol 50 (Bulk-Only). Interface 2's bulk OUT 0x03 and bulk IN 0x83 are the same
++ * physical endpoints the boot disk uses (hakios.usb_disk.c), which only takes them with usb_disk=1; this one is
++ * usb_msc=1, and the two are never on together. Windows binds its own usbstor.sys to the interface: nothing to install
++ * on the computer, it is just a removable disk.
++ *
++ * The backing store is a FAT volume's sectors, served from a buffer hakios.usb_msc.c keeps. This header moves bytes and
++ * speaks SCSI only, so every branch of it can be tried without hardware.
++ *
++ * Sources: the USB Mass Storage Class Bulk-Only Transport specification (rev 1.0); the SCSI Primary Commands and SCSI
++ * Block Commands command sets. No code of any other implementation was used.
++ */
++#ifndef _HAKIOS_USB_MSC_H_
++#define _HAKIOS_USB_MSC_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if defined(KERNEL)
++#include <libkern/libkern.h>
++#else
++#include <string.h>
++#endif
++
++#define USBMSC_VID        0x1209   /* pid.codes' test VID, the same one the console wears */
++#define USBMSC_PID        0x0003   /* a third identity: the serial port, the boot disk, the file drop */
++#define USBMSC_EP_OUT     0x03     /* interface 2's bulk endpoints, where the boot disk's were */
++#define USBMSC_EP_IN      0x83
++#define USBMSC_HS_BULK    512
++#define USBMSC_FS_BULK    64
++
++#define USBMSC_BLOCK      512u     /* the volume's sector size, FAT32's own */
++
++/* the SCSI operation codes answered */
++enum {
++	MSC_TEST_UNIT_READY = 0x00,
++	MSC_REQUEST_SENSE   = 0x03,
++	MSC_INQUIRY         = 0x12,
++	MSC_MODE_SELECT_6   = 0x15,
++	MSC_START_STOP      = 0x1b,
++	MSC_PREVENT_ALLOW   = 0x1e,
++	MSC_MODE_SENSE_6    = 0x1a,
++	MSC_READ_FORMAT_CAP = 0x23,
++	MSC_READ_CAPACITY   = 0x25,
++	MSC_READ_10         = 0x28,
++	MSC_WRITE_10        = 0x2a,
++	MSC_VERIFY_10       = 0x2f,
++	MSC_SYNC_CACHE      = 0x35,
++};
++
++/* sense keys: the low nibble of byte 2 of the fixed-format sense data */
++enum {
++	MSC_SK_NO_SENSE        = 0x0,
++	MSC_SK_NOT_READY       = 0x2,
++	MSC_SK_ILLEGAL_REQUEST = 0x5,
++	MSC_SK_UNIT_ATTENTION  = 0x6,
++	MSC_SK_DATA_PROTECT    = 0x7,
++};
++
++/*
++ * Command Block Wrapper: thirty-one bytes, its numbers little endian on the wire. flags bit 7: 1 the data goes to the
++ * computer (a read), 0 it comes from it (a write).
++ */
++struct msc_cbw {
++	uint32_t signature;            /* MSC_CBW_SIG */
++	uint32_t tag;
++	uint32_t data_len;             /* bytes of the data stage; 0 for the commands that have none */
++	uint8_t  flags;
++	uint8_t  lun;
++	uint8_t  cdb_len;
++	uint8_t  cdb[16];
++};
++
++/* Command Status Wrapper: thirteen bytes, the same endianness. */
++struct msc_csw {
++	uint32_t signature;            /* MSC_CSW_SIG */
++	uint32_t tag;
++	uint32_t data_residue;         /* bytes of the data stage that were not moved */
++	uint8_t  status;
++};
++
++#define MSC_CBW_SIG       0x55534243u   /* "USBC", big-endian exactly as it lies on the wire */
++#define MSC_CSW_SIG       0x55534253u   /* "USBS" */
++#define MSC_CSW_GOOD      0
++#define MSC_CSW_FAILED    1
++#define MSC_CSW_PHASE     2
++
++/* the volume's sectors. read and write len bytes at offset, 0 when they moved; hakios.usb_msc.c provides them. */
++typedef int (*msc_read_fn)(void *ctx, uint64_t offset, uint8_t *to, uint64_t len);
++typedef int (*msc_write_fn)(void *ctx, uint64_t offset, const uint8_t *from, uint64_t len);
++
++struct msc_volume {
++	void        *ctx;
++	msc_read_fn  read;
++	msc_write_fn write;
++	uint64_t     blocks;           /* how many USBMSC_BLOCK-byte blocks the volume holds */
++	bool         present;          /* media present: false while charging, true while files are being sent */
++	bool         readonly;         /* never for the drop volume; kept for write-protect and START STOP */
++	/* a unit attention waiting to be reported once (power-on, or the media came or went): the next command gives it */
++	uint8_t      ua_key;           /* 0: none waiting */
++	uint8_t      ua_asc, ua_ascq;
++	uint8_t      last_sense[18];   /* the last failure's sense, until REQUEST SENSE collects it; all zero: none */
++	bool         ejected;          /* the computer ejected the volume (START STOP UNIT, LoEj): hakios.usb_msc.c acts on it */
++};
++
++/* what one command's answer asks of the controller next */
++enum msc_phase {
++	MSC_NO_DATA,                   /* no data stage: the status goes at once */
++	MSC_DATA_IN,                   /* send res.data_len bytes from res.data, then the status */
++	MSC_DATA_OUT,                  /* take res.data_len bytes into the volume, then the status */
++};
++
++enum msc_status {
++	MSC_GOOD,                      /* completed */
++	MSC_CHECK_CONDITION,           /* failed: res.sense holds why */
++	MSC_PHASE_ERROR,               /* the data stage did not match the command */
++};
++
++struct msc_result {
++	enum msc_status  status;
++	enum msc_phase   phase;
++	uint32_t         data_len;     /* bytes to send (DATA_IN) or to expect (DATA_OUT) */
++	const uint8_t    *data;        /* DATA_IN's bytes */
++	uint8_t          sense[18];    /* valid when status is MSC_CHECK_CONDITION */
++};
++
++/*
++ * Big-endian readers and writers: the SCSI side's own order -- a command's LBA and a READ CAPACITY's answer lie in
++ * this order. The wrappers' fields (BOT §5.1, §5.2: "LSB (byte 0) first") are the other kind, below.
++ */
++static inline uint32_t
++msc_be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++
++static inline void
++msc_put_be32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24);
++	p[1] = (uint8_t)(v >> 16);
++	p[2] = (uint8_t)(v >> 8);
++	p[3] = (uint8_t)v;
++}
++
++/* little-endian readers and writers: BOT's wrappers AND the volume's own structures both lie in this order */
++static inline uint32_t
++msc_le32(const uint8_t *p)
++{
++	return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
++}
++
++static inline void
++usbmsc_put_le16(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static inline void
++usbmsc_put_le32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)(v >> 16);
++	p[3] = (uint8_t)(uint32_t)(v >> 24);
++}
++
++/* a fixed-format sense (SPC): the key in byte 2's low nibble, ASC in 12, ASCQ in 13, eighteen bytes whole */
++static inline void
++msc_sense_set(uint8_t out[18], uint8_t key, uint8_t asc, uint8_t ascq)
++{
++	memset(out, 0, 18);
++	out[0] = 0x70;                  /* current errors, fixed format */
++	out[2] = (uint8_t)(key & 0x0f);
++	out[7] = 10;                    /* additional sense length: ten more bytes follow */
++	out[12] = asc;
++	out[13] = ascq;
++}
++
++/* a unit attention to be reported by the next command: 0x29/0 power on, 0x28/0 the media changed */
++static inline void
++msc_attention(struct msc_volume *vol, uint8_t key, uint8_t asc, uint8_t ascq)
++{
++	vol->ua_key = key;
++	vol->ua_asc = asc;
++	vol->ua_ascq = ascq;
++}
++
++/* fail a command: the sense goes out with it and is kept for REQUEST SENSE to hand back afterwards */
++static inline void
++msc_fail(struct msc_volume *vol, struct msc_result *res, uint8_t key, uint8_t asc, uint8_t ascq)
++{
++	msc_sense_set(res->sense, key, asc, ascq);
++	memcpy(vol->last_sense, res->sense, sizeof(res->sense));
++	res->status = MSC_CHECK_CONDITION;
++}
++
++/*
++ * One SCSI command. res says what the controller does next -- a data stage's direction and length, or none -- and on
++ * failure the sense to report. Only the CDB is looked at; the tag and the wrapper's length are hakios.usb_msc.c's.
++ * buf is where an INQUIRY/MODE SENSE/READ CAPACITY answer is built, at least cap bytes; res.data points into it.
++ */
++static inline void
++usb_msc_scsi(struct msc_volume *vol, const uint8_t cdb[16], uint8_t *buf, size_t cap, struct msc_result *res)
++{
++	uint8_t opcode = cdb[0];
++
++	memset(res, 0, sizeof(*res));
++	res->status = MSC_GOOD;
++
++	/* a unit attention fails the next command, once; INQUIRY never reports it, REQUEST SENSE hands it over itself */
++	if (vol->ua_key != 0 && opcode != MSC_REQUEST_SENSE && opcode != MSC_INQUIRY) {
++		msc_fail(vol, res, vol->ua_key, vol->ua_asc, vol->ua_ascq);
++		vol->ua_key = 0;
++		return;
++	}
++
++	if (!vol->present && opcode != MSC_INQUIRY && opcode != MSC_REQUEST_SENSE && opcode != MSC_TEST_UNIT_READY &&
++	    opcode != MSC_START_STOP && opcode != MSC_PREVENT_ALLOW && opcode != MSC_MODE_SENSE_6) {
++		/* no media while charging: anything that would touch the volume says so */
++		msc_fail(vol, res, MSC_SK_NOT_READY, 0x3a, 0x00);   /* medium not present */
++		return;
++	}
++
++	switch (opcode) {
++	case MSC_TEST_UNIT_READY:
++		if (!vol->present) {
++			msc_fail(vol, res, MSC_SK_NOT_READY, 0x3a, 0x00);
++		}
++		break;
++
++	case MSC_REQUEST_SENSE: {
++		uint32_t want = cdb[4];                       /* the allocation length; zero means the standard eighteen */
++
++		if (cap < 18) {
++			res->status = MSC_PHASE_ERROR;
++			break;
++		}
++		if (vol->ua_key != 0) {
++			msc_sense_set(buf, vol->ua_key, vol->ua_asc, vol->ua_ascq);
++			vol->ua_key = 0;
++		} else if (vol->last_sense[0] != 0) {
++			memcpy(buf, vol->last_sense, 18);
++		} else {
++			msc_sense_set(buf, MSC_SK_NO_SENSE, 0, 0);
++		}
++		memset(vol->last_sense, 0, sizeof(vol->last_sense));      /* collected */
++		res->phase = MSC_DATA_IN;
++		res->data = buf;
++		res->data_len = want == 0 || want > 18 ? 18 : want;
++		break;
++	}
++
++	case MSC_INQUIRY: {
++		/* a removable direct-access block device; thirty-six bytes, or fewer when the allocation length (the CDB's
++		 * bytes three and four, big endian) says so */
++		static const char ident[] = "HakiOS  HakiOS Files    1.00";
++		uint32_t want = (uint32_t)cdb[3] << 8 | cdb[4];
++
++		if ((cdb[1] & 1) != 0 || cdb[2] != 0) {
++			msc_fail(vol, res, MSC_SK_ILLEGAL_REQUEST, 0x24, 0x00);   /* no vital product data pages here */
++			break;
++		}
++		if (cap < 36) {
++			res->status = MSC_PHASE_ERROR;
++			break;
++		}
++		memset(buf, 0, 36);
++		buf[1] = 0x80;                            /* removable media */
++		buf[2] = 0x04;                            /* SPC-2 */
++		buf[3] = 0x02;                            /* the response's data format */
++		buf[4] = 31;                              /* the bytes that follow this one */
++		memcpy(buf + 8, ident, 28);
++		res->phase = MSC_DATA_IN;
++		res->data = buf;
++		res->data_len = want == 0 || want > 36 ? 36 : want;
++		break;
++	}
++
++	case MSC_MODE_SENSE_6: {
++		/* a mode parameter header and nothing else: no pages, no block descriptor */
++		uint32_t want = cdb[4];
++
++		if (cap < 4) {
++			res->status = MSC_PHASE_ERROR;
++			break;
++		}
++		memset(buf, 0, 4);
++		buf[0] = 3;                               /* the bytes that follow this one */
++		buf[2] = vol->readonly ? 0x80 : 0;
++		res->phase = MSC_DATA_IN;
++		res->data = buf;
++		res->data_len = want == 0 || want > 4 ? 4 : want;
++		break;
++	}
++
++	case MSC_READ_FORMAT_CAP: {
++		/* one descriptor: formatted media of so many blocks (Windows asks this of every removable disk) */
++		uint32_t want = (uint32_t)cdb[7] << 8 | cdb[8];
++
++		if (cap < 12) {
++			res->status = MSC_PHASE_ERROR;
++			break;
++		}
++		memset(buf, 0, 12);
++		buf[3] = 8;
++		msc_put_be32(buf + 4, (uint32_t)vol->blocks);
++		msc_put_be32(buf + 8, USBMSC_BLOCK);
++		buf[8] = 2;                               /* formatted media */
++		res->phase = MSC_DATA_IN;
++		res->data = buf;
++		res->data_len = want < 12 ? want : 12;
++		break;
++	}
++
++	case MSC_START_STOP:
++		if ((cdb[4] & 3) == 2) {
++			vol->ejected = true;              /* LoEj without Start: the computer is done with the volume */
++		}
++		break;
++
++	case MSC_MODE_SELECT_6:
++	case MSC_PREVENT_ALLOW:
++	case MSC_SYNC_CACHE:
++	case MSC_VERIFY_10:
++		/* taken and done: the media lock, cache flush and verify are all no-ops for a drop volume */
++		break;
++
++	case MSC_READ_CAPACITY: {
++		uint64_t last = vol->blocks != 0 ? vol->blocks - 1 : 0;
++
++		if (cap < 8) {
++			res->status = MSC_PHASE_ERROR;
++			break;
++		}
++		msc_put_be32(buf + 0, (uint32_t)last);
++		msc_put_be32(buf + 4, USBMSC_BLOCK);
++		res->phase = MSC_DATA_IN;
++		res->data = buf;
++		res->data_len = 8;
++		break;
++	}
++
++	case MSC_READ_10:
++	case MSC_WRITE_10: {
++		uint32_t lba = msc_be32(cdb + 2);
++		uint32_t blocks = (uint32_t)(((uint32_t)cdb[7] << 8) | cdb[8]);
++		uint64_t at = (uint64_t)lba * USBMSC_BLOCK;
++		uint64_t len = (uint64_t)blocks * USBMSC_BLOCK;
++
++		if (blocks == 0) {
++			break;                      /* nothing to move */
++		}
++		if (at + len > vol->blocks * USBMSC_BLOCK) {
++			msc_fail(vol, res, MSC_SK_ILLEGAL_REQUEST, 0x21, 0x00);   /* LBA out of range */
++			break;
++		}
++		if (opcode == MSC_WRITE_10 && vol->readonly) {
++			msc_fail(vol, res, MSC_SK_DATA_PROTECT, 0x27, 0x00);   /* write-protected */
++			break;
++		}
++		res->phase = opcode == MSC_READ_10 ? MSC_DATA_IN : MSC_DATA_OUT;
++		res->data_len = (uint32_t)len;
++		/* where the bytes go for a read, and what hakios.usb_msc.c writes for a write, is its business */
++		break;
++	}
++
++	default:
++		msc_fail(vol, res, MSC_SK_ILLEGAL_REQUEST, 0x20, 0x00);   /* invalid command */
++		break;
++	}
++}
++
++/* ---- descriptors: what a computer sees with usb_msc=1 ---- */
++
++#define USBMSC_IAD_LEN      8    /* the two serial interfaces bound as one CDC function */
++#define USBMSC_IFACE_LEN    23   /* interface 2 plus its two bulk endpoints */
++
++/* interface 2 (mass storage, SCSI transparent command set, Bulk-Only) and its bulk endpoints; USBMSC_IFACE_LEN bytes into out */
++static inline size_t
++usbmsc_iface_desc(uint8_t *out, bool high_speed)
++{
++	uint16_t bulk = high_speed ? USBMSC_HS_BULK : USBMSC_FS_BULK;
++	const uint8_t d[USBMSC_IFACE_LEN] = {
++		9, 4, 2, 0, 2, 0x08, 0x06, 0x50, 0,                    /* interface 2: MSC / SCSI / BOT */
++		7, 5, USBMSC_EP_OUT, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
++		7, 5, USBMSC_EP_IN, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
++	};
++
++	memcpy(out, d, sizeof(d));
++	return sizeof(d);
++}
++
++/*
++ * The whole configuration with the storage interface added: the ACM base (usbacm_config_desc()'s bytes, base_len of
++ * them) gets an interface association descriptor for its two serial interfaces -- needed once the device descriptor
++ * says each interface carries its own class -- and the storage interface follows. total is base_len + 31.
++ */
++static inline size_t
++usbmsc_config_desc(uint8_t *out, const uint8_t *acm, size_t base_len, bool high_speed, uint8_t type)
++{
++	const uint8_t iad[USBMSC_IAD_LEN] = { 8, 11, 0, 2, 0x02, 0x02, 0x00, 0 };   /* interfaces 0 and 1: CDC, ACM */
++	uint8_t iface[USBMSC_IFACE_LEN];
++	uint16_t total = (uint16_t)(base_len + USBMSC_IAD_LEN + USBMSC_IFACE_LEN);
++
++	(void)usbmsc_iface_desc(iface, high_speed);
++	memcpy(out, acm, 9);
++	out[1] = type;                                   /* 2 here, 7 for "other speed" */
++	out[2] = (uint8_t)(total & 0xff);
++	out[3] = (uint8_t)(total >> 8);
++	out[4] = 3;                                      /* bNumInterfaces: 0, 1, 2 */
++	memcpy(out + 9, iad, sizeof(iad));
++	memcpy(out + 9 + sizeof(iad), acm + 9, base_len - 9);
++	memcpy(out + base_len + sizeof(iad), iface, sizeof(iface));
++	return total;
++}
++
++/* a served device or qualifier descriptor patched for storage mode: the class is each interface's (0), the storage identity */
++static inline void
++usbmsc_identity_patch(uint8_t *desc, uint16_t pid)
++{
++	desc[4] = 0x00;                                  /* bDeviceClass */
++	desc[5] = 0x00;                                  /* bDeviceSubClass */
++	desc[6] = 0x00;                                  /* bDeviceProtocol */
++	desc[10] = (uint8_t)(pid & 0xff);                /* idVendor stays the same */
++	desc[11] = (uint8_t)(pid >> 8);                  /* idProduct: this function's own */
++}
++
++/* ---- Bulk-Only Transport's two class requests, addressed to interface 2 ---- */
++
++enum msc_class_action {
++	MSC_CLASS_IGNORE = 0,     /* not one of these: leave the answer to whoever else would */
++	MSC_CLASS_STATUS,         /* taken, no data stage: the status goes at once */
++	MSC_CLASS_IN,             /* send *lun (one byte), then the status */
++	MSC_CLASS_STALL,
++};
++
++/*
++ * GET MAX LUN answers with the number of the highest LUN: one LUN, number 0. BULK-ONLY RESET is sent by the computer
++ * after enumeration and before the first command; there is nothing to reset but the toggle state, which
++ * hakios.usb_msc.c does. Standard requests to interface 2 are ignored here: the gadget's generic path answers them.
++ */
++static inline enum msc_class_action
++usbmsc_class_setup(const uint8_t p[8], uint8_t *lun)
++{
++	uint8_t type = p[0], req = p[1];
++	uint16_t index = (uint16_t)(p[4] | p[5] << 8), length = (uint16_t)(p[6] | p[7] << 8);
++
++	/* class requests travel to an interface (recipient 001b); wIndex says which one: always interface 2 here */
++	if ((type & 0x60) == 0x00 || (type & 0x1f) != 0x01 || index != 2) {
++		return MSC_CLASS_IGNORE;
++	}
++	if (req == 0xfe && (type & 0x80) != 0 && length == 1) {   /* GET MAX LUN */
++		*lun = 0;
++		return MSC_CLASS_IN;
++	}
++	if (req == 0xff && (type & 0x80) == 0 && length == 0) {   /* BULK-ONLY MASS STORAGE RESET */
++		return MSC_CLASS_STATUS;
++	}
++	return MSC_CLASS_STALL;
++}
++
++/* ---- the wrappers around the commands ---- */
++
++/* parse a thirty-one byte Command Block Wrapper; false when it is not one: wrong signature, a LUN, or an impossible CDB length */
++static inline bool
++msc_cbw_parse(const uint8_t p[31], struct msc_cbw *cbw)
++{
++	if (msc_be32(p) != MSC_CBW_SIG) {
++		return false;
++	}
++	cbw->signature = MSC_CBW_SIG;
++	cbw->tag = msc_le32(p + 4);            /* BOT §5.1: the wrappers' own fields are little endian */
++	cbw->data_len = msc_le32(p + 8);
++	cbw->flags = p[12];
++	cbw->lun = p[13];
++	cbw->cdb_len = p[14];
++	if (cbw->lun != 0 || cbw->cdb_len < 1 || cbw->cdb_len > 16) {
++		return false;
++	}
++	memset(cbw->cdb, 0, sizeof(cbw->cdb));
++	memcpy(cbw->cdb, p + 15, cbw->cdb_len);
++	return true;
++}
++
++/* BOT §5.1: bmCBWFlags' bit 7 is the direction -- 1 = Data-In (the device answers), 0 = Data-Out (the host writes) */
++static inline bool
++msc_cbw_in(const struct msc_cbw *cbw)
++{
++	return (cbw->flags & 0x80) != 0;
++}
++
++/* build a thirteen byte Command Status Wrapper into out; BOT §5.2: the wrapper's fields are little endian */
++static inline void
++msc_csw_build(uint8_t out[13], uint32_t tag, uint32_t residue, uint8_t status)
++{
++	msc_put_be32(out + 0, MSC_CSW_SIG);
++	usbmsc_put_le32(out + 4, tag);
++	usbmsc_put_le32(out + 8, residue);
++	out[12] = status;
++}
++
++
++/*
++ * What the wire has to carry for one command. The computer has said in the wrapper how many bytes the data stage has and
++ * which way they go, and it waits for exactly that stage whatever the command came to: a failed or shorter read still
++ * ends with a short packet (an empty one when nothing is sent), a refused write is still taken in and dropped, and only
++ * then comes the status, with the residue (BOT 6.7). Without that the computer's transfer never ends.
++ */
++struct msc_plan {
++	bool     in, out;              /* the data stage's direction; neither: the status at once */
++	bool     keep;                 /* out: the bytes go to the volume, not to nowhere */
++	uint32_t move;                 /* in: bytes to send (0: an empty packet); out: bytes to take in */
++	uint32_t residue;
++	uint8_t  status;               /* the CSW's */
++};
++
++static inline void
++msc_plan(const struct msc_cbw *cbw, const struct msc_result *res, struct msc_plan *p)
++{
++	bool to_host = msc_cbw_in(cbw), good = res->status == MSC_GOOD;
++	bool block = cbw->cdb[0] == MSC_READ_10 || cbw->cdb[0] == MSC_WRITE_10;
++
++	memset(p, 0, sizeof(*p));
++	p->residue = cbw->data_len;
++	p->status = res->status == MSC_CHECK_CONDITION ? MSC_CSW_FAILED : good ? MSC_CSW_GOOD : MSC_CSW_PHASE;
++	p->in = cbw->data_len != 0 && to_host;
++	p->out = cbw->data_len != 0 && !to_host;
++	if (good && res->phase != MSC_NO_DATA && ((res->phase == MSC_DATA_IN) != to_host ||
++	    (block && res->data_len != cbw->data_len))) {
++		if (block || cbw->data_len != 0) {
++			p->status = MSC_CSW_PHASE;        /* the wrapper and the command disagree */
++			good = false;
++		}
++	}
++	if (p->in && good && res->phase == MSC_DATA_IN) {
++		p->move = res->data_len < cbw->data_len ? res->data_len : cbw->data_len;
++		p->residue = cbw->data_len - p->move;
++	} else if (p->out) {
++		p->move = cbw->data_len;
++		p->keep = good && res->phase == MSC_DATA_OUT;
++		p->residue = good ? 0 : cbw->data_len;
++	}
++}
++
++/* ---- the backing store's shape: an empty FAT32 volume built from nothing ---- */
++
++/*
++ * usbmsc_fat32_format makes img (size bytes, a multiple of USBMSC_BLOCK) an empty FAT32 volume a computer mounts without
++ * being asked to format one: the boot sector and its backup, an FSInfo, two FATs, and an empty root directory in cluster
++ * 2. Clusters are as large as FAT32's floor of 65525 of them allows, 4 KB at most. Only the metadata is written -- what
++ * lies in the data clusters stays, and with it the memory behind clusters never used stays untouched. False when size
++ * cannot hold a FAT32. The fields' places: Microsoft's FAT specification (fatgen103), sections 3 to 5.
++ */
++static inline bool
++usbmsc_fat32_format(uint8_t *img, uint64_t size)
++{
++	const uint64_t total = size / USBMSC_BLOCK, reserved = 32, nfats = 2;
++	uint64_t fat = 0, clusters = 0;
++	uint32_t spc;
++	uint8_t bpb[USBMSC_BLOCK];
++
++	if (size == 0 || (size % USBMSC_BLOCK) != 0 || total > 0xffffffffull || total < 66000) {
++		return false;
++	}
++	for (spc = 8; spc != 0; spc /= 2) {
++		/* the largest FAT ever needed at this cluster size: one entry a cluster and the two reserved ones */
++		fat = (((total - reserved) / spc + 2) * 4 + USBMSC_BLOCK - 1) / USBMSC_BLOCK;
++		if (total <= reserved + nfats * fat) {
++			continue;
++		}
++		clusters = (total - reserved - nfats * fat) / spc;
++		if (clusters >= 65525) {
++			break;
++		}
++	}
++	if (spc == 0) {
++		return false;
++	}
++
++	/* the reserved sectors, the FATs and the root directory's cluster */
++	memset(img, 0, (size_t)((reserved + nfats * fat + spc) * USBMSC_BLOCK));
++	memset(bpb, 0, sizeof(bpb));
++	bpb[0] = 0xeb; bpb[1] = 0x58; bpb[2] = 0x90;      /* a jump past the parameters: no boot code is run here */
++	memcpy(bpb + 3, "MSDOS5.0", 8);
++	usbmsc_put_le16(bpb + 11, USBMSC_BLOCK);
++	bpb[13] = (uint8_t)spc;
++	usbmsc_put_le16(bpb + 14, (uint16_t)reserved);
++	bpb[16] = (uint8_t)nfats;
++	/* 17 root entries, 19 the 16-bit total, 22 the 16-bit FAT size: zero, which is what says FAT32 */
++	bpb[21] = 0xf8;                                   /* the media descriptor */
++	usbmsc_put_le16(bpb + 24, 63);                    /* a geometry nobody uses */
++	usbmsc_put_le16(bpb + 26, 255);
++	usbmsc_put_le32(bpb + 32, (uint32_t)total);
++	usbmsc_put_le32(bpb + 36, (uint32_t)fat);
++	usbmsc_put_le32(bpb + 44, 2);                     /* the root directory's first cluster */
++	usbmsc_put_le16(bpb + 48, 1);                     /* the FSInfo sector */
++	usbmsc_put_le16(bpb + 50, 6);                     /* the boot sector's backup */
++	bpb[64] = 0x80;
++	bpb[66] = 0x29;
++	usbmsc_put_le32(bpb + 67, 0x484b4f53);
++	memcpy(bpb + 71, "HAKIOS     ", 11);
++	memcpy(bpb + 82, "FAT32   ", 8);
++	bpb[510] = 0x55; bpb[511] = 0xaa;
++	memcpy(img, bpb, sizeof(bpb));
++	memcpy(img + 6 * USBMSC_BLOCK, bpb, sizeof(bpb));
++
++	uint8_t *fi = img + USBMSC_BLOCK;
++	usbmsc_put_le32(fi + 0, 0x41615252);
++	usbmsc_put_le32(fi + 484, 0x61417272);
++	usbmsc_put_le32(fi + 488, (uint32_t)(clusters - 1));   /* every cluster free but the root's own */
++	usbmsc_put_le32(fi + 492, 3);
++	usbmsc_put_le32(fi + 508, 0xaa550000);
++	memcpy(img + 7 * USBMSC_BLOCK, fi, USBMSC_BLOCK);
++
++	for (uint64_t f = 0; f < nfats; f++) {
++		uint8_t *fatp = img + (reserved + f * fat) * USBMSC_BLOCK;
++
++		usbmsc_put_le32(fatp + 0, 0x0ffffff8);    /* the media */
++		usbmsc_put_le32(fatp + 4, 0x0fffffff);    /* clean, no errors */
++		usbmsc_put_le32(fatp + 8, 0x0fffffff);    /* the root directory: one cluster, the last of its chain */
++	}
++	/* the root directory: the volume's name, then nothing */
++	uint8_t *root = img + (reserved + nfats * fat) * USBMSC_BLOCK;
++	memcpy(root, "HAKIOS     ", 11);
++	root[11] = 0x08;
++	return true;
++}
++
++#endif /* _HAKIOS_USB_MSC_H_ */
+diff --git a/drivers/usb/hakios.usb_msc_fn.h b/drivers/usb/hakios.usb_msc_fn.h
+new file mode 100644
+index 00000000..92d5a92e
+--- /dev/null
++++ b/drivers/usb/hakios.usb_msc_fn.h
+@@ -0,0 +1,507 @@
++/* included by hakios.dwc3.c. From baxino/scion-kernel, branch s9-full, drivers/usb/function/hakios.usb_msc.c (SPDX-License-Identifier: MIT-0),
++ * put on this tree's driver in one file, with a way back to the plain serial port. */
++#include "hakios.usb_msc.h"
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * hakios.usb_msc.c: the file-drop volume on the USB cable -- the computer side of it is Windows' own usbstor.sys,
++ * which needs nothing installed. usb_msc=1 gives the device a third interface (hakios.usb_msc.h's descriptors,
++ * served by hakios.usb_acm.h's branches): mass storage, Bulk-Only, on the same physical endpoints the boot disk
++ * uses (PEP_DISK_OUT/IN), so usb_msc=1 and usb_disk=1 are never on together.
++ *
++ * The volume is a FAT32's built at start (usbmsc_fat32_format) into memory this file keeps: charging mode shows no
++ * media, file-transfer mode shows the volume, and the switch between them is a unit attention, not a
++ * re-enumeration. Drops land in that memory; what reads them out and installs them is the userland daemon's
++ * business, not this's.
++ *
++ * One command at a time, driven by the poll's thread alone: hakios.dwc3_event.c hands the endpoints' completions
++ * here (usb_msc_complete), hakios.dwc3.c's tick calls usb_msc_pump, and nothing else touches the state. The flow
++ * per command: the 31-byte CBW in on bulk OUT, the SCSI command answered by usb_msc_scsi() (hakios.usb_msc.h),
++ * the data stage in chunks of MSC_DATA_SIZE through the DMA block, then the 13-byte CSW out on bulk IN.
++ *
++ * A DWC3 OUT transfer has to have room for whole packets: one armed for a wrapper's 31 bytes never completes, and
++ * says nothing (Linux: gadget->quirk_ep_out_aligned_size). So every OUT here is rounded up to a packet.
++ *
++ * Boot args: usb_msc=1 the function; usb_msc_mb=N its size in mebibytes (64 by default, 64..2048; the memory is
++ * pageable, so only what is written costs any); usb_msc_media=1 start in file-transfer mode instead of charging.
++ * kern.hakios.usb_msc_media is the switch at run time, usb_msc_data (root) reads the volume, usb_msc_format empties it.
++ */
++/* where the wrappers and the data stage lie in the DMA block (hakios.dwc3.h) */
++#define MSC_EPS                 ((1u << PEP_DISK_OUT) | (1u << PEP_DISK_IN))
++
++enum msc_run {
++	R_IDLE,                       /* nothing configured, or the link went down */
++	R_CBW,                        /* waiting for the next Command Block Wrapper */
++	R_IN,                         /* the data stage goes out to the computer */
++	R_OUT,                        /* the data stage comes in from it */
++	R_CSW,                        /* the Command Status Wrapper is on its way out */
++};
++
++static struct {
++	enum msc_run run;
++	struct msc_cbw cbw;
++	struct msc_volume vol;
++	uint8_t        *img;          /* the volume's sectors; kept across up/down cycles, so drops survive a re-plug */
++	uint64_t        img_len;
++	struct msc_plan plan;         /* what this command's data stage and status are */
++	uint32_t        moved;        /* bytes of the data stage moved so far */
++	uint32_t        chunk;        /* bytes of it asked of the transfer under way */
++	uint64_t        at;           /* the volume offset the data stage started at */
++	bool            from_vol;     /* the data stage is read from the volume, not built in scratch */
++	uint8_t         scratch[256]; /* INQUIRY, MODE SENSE, READ CAPACITY and the sense are built here */
++	int             want_media;   /* kern.hakios.usb_msc_media: what the chooser (or a boot arg) asks for */
++	int             present_shown;/* kern.hakios.usb_msc.present: m.vol.present as an int, for the sysctl's sake */
++	bool            up, dead;
++	uint64_t        n_cmds, n_bad;
++	uint64_t        n_armfail;        /* times arming an endpoint failed: the pump keeps retrying, silently */
++	uint64_t        n_ev;             /* completions the router sent here, up or not */
++	uint32_t        idle_ticks;       /* pump ticks since an arming that failed */
++	uint64_t        n_aborted;        /* transfers ended under a command (a reset recovery): the wait starts over */
++	uint64_t        n_wrote;          /* bytes written into the volume */
++	int             ejects;           /* times the computer ejected it */
++	volatile uint32_t formatting;     /* usb_msc_format is at work: the media stays out */
++} m = { .run = R_IDLE };
++
++static int
++msc_ram_read(__unused void *ctx, uint64_t offset, uint8_t *to, uint64_t len)
++{
++
++	memcpy(to, m.img + offset, (size_t)len);
++	return 0;
++}
++
++static int
++msc_ram_write(__unused void *ctx, uint64_t offset, const uint8_t *from, uint64_t len)
++{
++
++	memcpy(m.img + offset, from, (size_t)len);
++	return 0;
++}
++
++static int msc_state = -1;     /* -1 not looked at, 0 off, 1 on, -2 no memory for it */
++static uint32_t msc_arg;
++
++static bool
++usb_msc_on(void)
++{
++	uint32_t v = 0, mb = 512, media = 0;
++
++	if (msc_state == -1) {             /* once: this is asked on every event, and a failure stays one */
++		if (!PE_parse_boot_argn("usb_msc", &v, sizeof(v)) || v == 0) {
++			msc_state = 0;
++		} else {
++			uint64_t size;
++			msc_arg = v;
++			vm_offset_t va = 0;
++
++			(void)PE_parse_boot_argn("usb_msc_mb", &mb, sizeof(mb));
++			if (mb < 64 || mb > 2048) {
++				mb = 512;
++			}
++			/* pageable: a page nobody wrote costs nothing; half the size is tried when the map has no such room */
++			for (;; mb /= 2) {
++				size = (uint64_t)mb * 1024 * 1024;
++				if (kmem_alloc(kernel_map, &va, size, KMA_PAGEABLE | KMA_ZERO | KMA_DATA,
++				    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++					break;
++				}
++				if (mb < 128) {
++					va = 0;
++					break;
++				}
++			}
++			if (va == 0 || !usbmsc_fat32_format((uint8_t *)va, size)) {
++				if (va != 0) {
++					kmem_free(kernel_map, va, size);
++				}
++				say("usb msc: %u MB for the volume: no memory, the function stays off\n", mb);
++				msc_state = -2;
++			} else {
++				m.img = (uint8_t *)va;
++				m.img_len = size;
++				m.vol.ctx = &m;
++				m.vol.read = msc_ram_read;
++				m.vol.write = msc_ram_write;
++				m.vol.blocks = size / USBMSC_BLOCK;
++				m.vol.present = false;
++				(void)PE_parse_boot_argn("usb_msc_media", &media, sizeof(media));
++				m.want_media = media != 0;
++				msc_state = 1;
++				say("usb msc: the file-drop volume, %u MB FAT32; %s until asked otherwise\n", mb,
++				    m.want_media ? "showing files" : "charging");
++			}
++		}
++	}
++	return msc_state == 1;
++}
++
++/* ---- arming the endpoints: one transfer at a time on each, from the poll's thread ---- */
++
++static uint32_t
++msc_mps(void)
++{
++	return high_speed ? USBMSC_HS_BULK : USBMSC_FS_BULK;
++}
++
++static void *
++dma_at(uint32_t off)
++{
++	return (void *)(uintptr_t)(dma + off);
++}
++
++static uint32_t
++whole_packets(uint32_t len)
++{
++	uint32_t mps = msc_mps();
++
++	return (len + mps - 1) / mps * mps;
++}
++
++/* wait for the next Command Block Wrapper: thirty-one bytes in on bulk OUT, a short packet in room for a whole one */
++static void
++arm_cbw(void)
++{
++	m.idle_ticks = 0;
++	if (start_xfer(PEP_DISK_OUT, dma_pa + MSC_CBW_OFF, whole_packets(31), TRBCTL_NORMAL) != 0) {
++		m.n_armfail++;
++		m.run = R_IDLE;            /* the pump tries again */
++		return;
++	}
++	m.run = R_CBW;
++}
++
++/* the Command Status Wrapper out on bulk IN; the next wrapper is waited for once it has gone */
++static void
++send_csw(void)
++{
++	msc_csw_build((uint8_t *)dma_at(MSC_CSW_OFF), m.cbw.tag, m.plan.residue, m.plan.status);
++	m.run = start_xfer(PEP_DISK_IN, dma_pa + MSC_CSW_OFF, 13, TRBCTL_NORMAL) == 0 ? R_CSW : R_IDLE;
++}
++
++/* the next piece of a write's data stage, in on bulk OUT */
++static void
++arm_out(void)
++{
++	uint32_t left = m.plan.move - m.moved;
++
++	m.chunk = left < MSC_DATA_SIZE ? left : MSC_DATA_SIZE;
++	m.run = start_xfer(PEP_DISK_OUT, dma_pa + MSC_DATA_OFF, whole_packets(m.chunk), TRBCTL_NORMAL) == 0 ? R_OUT : R_IDLE;
++}
++
++/* the next piece of a read's data stage, out on bulk IN; an empty packet when there is nothing to send */
++static void
++send_in(void)
++{
++	uint32_t left = m.plan.move - m.moved;
++
++	m.chunk = left < MSC_DATA_SIZE ? left : MSC_DATA_SIZE;
++	if (m.chunk != 0 && m.from_vol) {
++		(void)m.vol.read(m.vol.ctx, m.at + m.moved, (uint8_t *)dma_at(MSC_DATA_OFF), m.chunk);
++	}
++	m.run = start_xfer(PEP_DISK_IN, dma_pa + MSC_DATA_OFF, m.chunk, TRBCTL_NORMAL) == 0 ? R_IN : R_IDLE;
++}
++
++/* a transfer on bulk OUT ended while a wrapper was waited for: answer it, or say nothing when it is not one */
++static void
++cbw_ready(uint32_t done)
++{
++	uint8_t raw[31];
++	struct msc_result res;
++
++	memcpy(raw, dma_at(MSC_CBW_OFF), sizeof(raw));
++	m.n_cmds++;
++	if (done != 31 || !msc_cbw_parse(raw, &m.cbw)) {
++		/* not a wrapper, or one for a LUN there is not: the computer's reset recovery follows its own timeout */
++		m.n_bad++;
++		say("usb msc: %u bytes that are no wrapper (%08x): ignored\n", done, msc_be32(raw));
++		arm_cbw();
++		return;
++	}
++	usb_msc_scsi(&m.vol, m.cbw.cdb, m.scratch, sizeof(m.scratch), &res);
++	msc_plan(&m.cbw, &res, &m.plan);
++	if (m.plan.status == MSC_CSW_PHASE) {
++		m.n_bad++;
++	}
++	m.moved = 0;
++	m.from_vol = m.cbw.cdb[0] == MSC_READ_10;
++	m.at = (uint64_t)msc_be32(m.cbw.cdb + 2) * USBMSC_BLOCK;
++	if (m.plan.in) {
++		if (m.plan.move != 0 && !m.from_vol) {
++			memcpy(dma_at(MSC_DATA_OFF), res.data, m.plan.move);
++		}
++		send_in();
++	} else if (m.plan.out) {
++		arm_out();
++	} else {
++		send_csw();
++	}
++}
++
++/* ---- the controller's completions, from hakios.dwc3_event.c: each starts what follows it ---- */
++
++static void
++usb_msc_complete(int p)
++{
++	uint32_t done;
++
++	m.n_ev++;                     /* counted even when down: says whether completions arrive at all */
++	if (!m.up) {
++		return;
++	}
++	done = trb_of(p)->size & TRB_SIZE_MASK;
++	done = pep[p].len > done ? pep[p].len - done : 0;
++	if (p == PEP_DISK_IN) {
++		if (m.run == R_CSW) {
++			arm_cbw();                 /* the status is with the computer: the next command */
++		} else if (m.run == R_IN) {
++			m.moved += done;
++			if (m.chunk != 0 && m.moved < m.plan.move) {
++				send_in();
++			} else {
++				send_csw();
++			}
++		}
++		return;
++	}
++	if (p != PEP_DISK_OUT) {
++		return;
++	}
++	if (m.run == R_CBW) {
++		cbw_ready(done);
++	} else if (m.run == R_OUT) {
++		uint32_t got = done < m.chunk ? done : m.chunk;
++
++		if (m.plan.keep && got != 0) {
++			(void)m.vol.write(m.vol.ctx, m.at + m.moved, (const uint8_t *)dma_at(MSC_DATA_OFF), got);
++			m.n_wrote += got;
++		}
++		m.moved += got;
++		if (got == m.chunk && m.moved < m.plan.move) {
++			arm_out();
++			return;
++		}
++		if (m.moved < m.plan.move) {
++			m.plan.residue = m.plan.move - m.moved;     /* the computer stopped short of what it announced */
++			m.plan.status = MSC_CSW_FAILED;
++		}
++		send_csw();
++	}
++}
++
++/* ---- the tick's call: the media switch between commands, and a wait that has to start over ---- */
++
++static void
++usb_msc_pump(void)
++{
++	if (!m.up) {
++		return;
++	}
++	if (m.vol.ejected && m.run == R_CBW) {
++		m.vol.ejected = false;
++		m.want_media = 0;
++		m.ejects++;
++		say("usb msc: the computer ejected the volume\n");
++	}
++	/*
++	 * The chooser's wish, applied between commands: media came or went. Coming is reported as a unit attention
++	 * (0x28/0), going by itself (medium not present): no re-enumeration, the same interface stays bound.
++	 */
++	if ((m.run == R_CBW || m.run == R_IDLE) && m.vol.present != (m.want_media != 0) &&
++	    !os_atomic_load(&m.formatting, acquire)) {
++		m.vol.present = m.want_media != 0;
++		m.present_shown = m.vol.present;
++		if (m.vol.present) {
++			msc_attention(&m.vol, MSC_SK_UNIT_ATTENTION, 0x28, 0x00);
++		}
++		say("usb msc: the volume is now %s\n", m.vol.present ? "showing files" : "charging");
++	}
++	/*
++	 * A wait whose transfer is no longer there: endpoint 0 ended it to clear a halt, which is how a computer's reset
++	 * recovery finishes. Every completion arms the next transfer at once, so nothing else looks like this. (A quiet
++	 * wait for a wrapper is left alone however long it is: that is an idle disk.)
++	 */
++	if (((m.run == R_CBW || m.run == R_OUT) && !pep[PEP_DISK_OUT].active) ||
++	    ((m.run == R_IN || m.run == R_CSW) && !pep[PEP_DISK_IN].active)) {
++		m.n_aborted++;
++		end_xfer(PEP_DISK_OUT);
++		arm_cbw();
++		return;
++	}
++	if (m.run == R_IDLE && ++m.idle_ticks >= 64) {
++		end_xfer(PEP_DISK_OUT);
++		end_xfer(PEP_DISK_IN);
++		arm_cbw();
++	}
++}
++
++/* a computer that cannot make anything of the three interfaces gets the plain serial port after two minutes, as without
++ * usb_msc=1. usb_msc=2 (for trying): also when the serial port has brought nothing by then. */
++static void usb_msc_down(void);
++
++static void
++usb_msc_watch(void)
++{
++	static bool settled;
++	clock_sec_t sec;
++	clock_nsec_t nsec;
++
++	if (settled || msc_state != 1) {
++		return;
++	}
++	if (acm.config != 0 && (msc_arg != 2 || n_out != 0)) {
++		settled = true;
++		return;
++	}
++	clock_get_system_nanotime(&sec, &nsec);
++	if (sec < 120 || n_resets == 0) {
++		return;
++	}
++	settled = true;
++	usb_msc_down();
++	msc_state = 0;
++	want_restart = true;
++	say("usb msc: the computer does not take the phone with the disk: off until the next start\n");
++}
++
++/* ---- up and down, as the ACM's own are (hakios.usb_acm.c calls these) ---- */
++
++static void
++usb_msc_up(void)
++{
++	if (!usb_msc_on()) {
++		return;
++	}
++	if (ep_config(PEP_DISK_OUT, 2, msc_mps(), DEPCFG_ACTION_INIT, 0) != 0 ||
++	    ep_config(PEP_DISK_IN, 2, msc_mps(), DEPCFG_ACTION_INIT, 0) != 0) {
++		say("usb msc: the storage endpoints could not be configured\n");
++		return;
++	}
++	wr(DALEPENA, rd(DALEPENA) | MSC_EPS);
++	m.up = true;
++	/* a fresh enumeration: the media as asked for, and no attention or old failure waiting to be reported */
++	m.vol.present = m.want_media != 0 && !os_atomic_load(&m.formatting, acquire);
++	m.present_shown = m.vol.present;
++	m.vol.ua_key = 0;
++	m.vol.ejected = false;
++	memset(m.vol.last_sense, 0, sizeof(m.vol.last_sense));
++	m.run = R_IDLE;
++	arm_cbw();
++	say("usb msc: storage up, %s until asked otherwise\n", m.vol.present ? "showing files" : "charging");
++}
++
++static void
++usb_msc_down(void)
++{
++	if (!m.up) {
++		return;
++	}
++	m.up = false;
++	m.run = R_IDLE;
++	end_xfer(PEP_DISK_OUT);
++	end_xfer(PEP_DISK_IN);
++	wr(DALEPENA, rd(DALEPENA) & ~MSC_EPS);
++}
++
++/* ---- what the phone and the tools can see and ask ---- */
++
++SYSCTL_DECL(_kern_hakios);
++/* CTLFLAG_KERN: hakdevd on the console reads and sets these from the kernel's own side. The switch is root's (usbdropd):
++ * an application must not be able to show the volume to a computer nobody was asked about. */
++SYSCTL_INT(_kern_hakios, OID_AUTO, usb_msc_media, CTLFLAG_RD | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_KERN,
++    &m.want_media, 0, "1: the drop volume shows over USB (file transfer), 0: charging only; applied between commands");
++SYSCTL_INT(_kern_hakios, OID_AUTO, usb_msc_present, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.present_shown, 0, "media present right now: what the computer sees this very moment");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, usb_msc_cmds, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.n_cmds, "Command Block Wrappers answered");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, usb_msc_bad, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.n_bad, "wrappers refused: no signature, a bad LUN or CDB length, or a phase that did not match");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, usb_msc_armfail, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.n_armfail, "times arming the CBW endpoint failed; the pump retries on every tick");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, usb_msc_events, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.n_ev, "endpoint completions the router sent to the storage function");
++SYSCTL_INT(_kern_hakios, OID_AUTO, usb_msc_run, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.run, 0, "the state: 0 idle, 1 waiting for a wrapper, 2 data to the computer, 3 data from it, 4 the status on its way");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, usb_msc_aborted, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.n_aborted, "commands cut off by the computer's reset recovery");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, usb_msc_wrote, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.n_wrote, "bytes the computer wrote into the volume; still for a while: the copying is over");
++SYSCTL_INT(_kern_hakios, OID_AUTO, usb_msc_ejects, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.ejects, 0, "times the computer ejected the volume");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, usb_msc_size, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
++    &m.img_len, "the volume's size in bytes, 0 without one");
++
++/* the volume's memory against its replacement: the two calls below are the only ones that sleep with it */
++static LCK_GRP_DECLARE(msc_grp, "hakios.usb_msc");
++static LCK_MTX_DECLARE(msc_mtx, &msc_grp);
++
++/*
++ * The volume's bytes, for usbdropd (userland/src/usbdropd.c). Read: the offset (8 bytes) as the new value, as many bytes
++ * as the old buffer holds. Write, only while the computer does not have the volume: the offset and the bytes after it.
++ */
++static int
++sysctl_msc_data SYSCTL_HANDLER_ARGS
++{
++	uint64_t at = 0, len;
++	bool write = req->oldptr == USER_ADDR_NULL;
++	int error;
++
++#pragma unused(oidp, arg1, arg2)
++	if (req->newptr == USER_ADDR_NULL || req->newlen < sizeof(at) || (!write && req->newlen != sizeof(at))) {
++		return EINVAL;
++	}
++	error = SYSCTL_IN(req, &at, sizeof(at));
++	if (error != 0) {
++		return error;
++	}
++	len = write ? req->newlen - sizeof(at) : req->oldlen;
++	lck_mtx_lock(&msc_mtx);
++	if (m.img == NULL) {
++		error = ENXIO;
++	} else if (at > m.img_len || len > m.img_len - at || len > 1024 * 1024) {
++		error = EINVAL;
++	} else if (!write) {
++		error = SYSCTL_OUT(req, m.img + at, len);
++	} else if (m.up && m.vol.present) {
++		error = EBUSY;
++	} else {
++		error = SYSCTL_IN(req, m.img + at, len);
++	}
++	lck_mtx_unlock(&msc_mtx);
++	return error;
++}
++SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_msc_data, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_msc_data, "S", "the volume's bytes, up to 1 MB: the offset in and bytes out, or the offset and bytes in; root only");
++
++/* 1 written: an empty volume in new memory, what the old one took given back; only while the computer does not have it */
++static int
++sysctl_msc_format SYSCTL_HANDLER_ARGS
++{
++	vm_offset_t va = 0, old;
++	int v = 0, error;
++
++#pragma unused(arg1, arg2)
++	error = sysctl_handle_int(oidp, &v, 0, req);
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (v != 1 || m.img == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&msc_mtx);
++	os_atomic_store(&m.formatting, 1, release);
++	IOSleep(20);                    /* a poll that had looked at the flag before is through by now */
++	if (m.up && m.vol.present) {
++		error = EBUSY;
++	} else if (kmem_alloc(kernel_map, &va, m.img_len, KMA_PAGEABLE | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		error = ENOMEM;
++	} else {
++		(void)usbmsc_fat32_format((uint8_t *)va, m.img_len);
++		old = (vm_offset_t)m.img;
++		m.img = (uint8_t *)va;
++		kmem_free(kernel_map, old, m.img_len);
++	}
++	os_atomic_store(&m.formatting, 0, release);
++	lck_mtx_unlock(&msc_mtx);
++	return error;
++}
++SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_msc_format, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_msc_format, "I", "1: empty the volume (refused while the computer sees it); root only");
 diff --git a/mali-metal/src/air.c b/mali-metal/src/air.c
 index 5154216a..fac0ce47 100644
 --- a/mali-metal/src/air.c
@@ -960,6 +2395,106 @@ index c94ee5c4..80c1d267 100644
        n[last->nr_xr++] = (struct mmd_xr_use){.t = t, .store = true};
        last->xr = n;
     }
+diff --git a/tools/ios27/appsync/appinst.m b/tools/ios27/appsync/appinst.m
+index 20dbee0b..ae73d038 100644
+--- a/tools/ios27/appsync/appinst.m
++++ b/tools/ios27/appsync/appinst.m
+@@ -1,46 +1,40 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+-// Uses AppSync appinst's LSApplicationWorkspace install entry point.
++// unixnu-appinst for iOS 27.2: LSApplicationWorkspace's install methods answer "unimplemented" (-4) there; InstallCoordination's stands.
+ #import <Foundation/Foundation.h>
+-#import <objc/runtime.h>
++#import <objc/message.h>
++#import <malloc/malloc.h>
+ #import <dlfcn.h>
+-
+-@interface NSObject (UniXNUInstall)
+-+ (id)defaultWorkspace;
+-- (BOOL)installApplication:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error;
+-@end
+-
++static NSString *say(__unsafe_unretained id x) {
++    if (!x) return @"nil";
++    if (!((uintptr_t)x >> 63) && malloc_size((__bridge const void *)x) == 0) return [NSString stringWithFormat:@"%p", (__bridge void *)x];
++    return [x description];
++}
+ int main(int argc, const char **argv) {
+     @autoreleasepool {
+-        if (argc != 2 && argc != 3) {
+-            fprintf(stderr, "usage: unixnu-appinst [BUNDLE_ID] FILE.ipa\n");
+-            return 2;
+-        }
+-        dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
+-        Class cls = objc_getClass("LSApplicationWorkspace");
+-        if (![cls respondsToSelector:@selector(defaultWorkspace)]) return 3;
+-        id workspace = [cls defaultWorkspace];
+-        if (![workspace respondsToSelector:@selector(installApplication:withOptions:error:)]) return 3;
+-        NSFileManager *files = NSFileManager.defaultManager;
+-        NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+-        NSError *error = nil;
+-        if (![files createDirectoryAtPath:directory withIntermediateDirectories:NO
+-            attributes:@{NSFilePosixPermissions: @0755} error:&error]) {
+-            NSLog(@"%@", error); return 4;
+-        }
+-        NSString *copy = [directory stringByAppendingPathComponent:@"install.ipa"];
+-        BOOL installed = NO;
+-        @try {
+-            // MobileInstallation may consume the input. Keep the caller's IPA.
+-            if ([files copyItemAtPath:@(argv[argc - 1]) toPath:copy error:&error])
+-                installed = [workspace installApplication:[NSURL fileURLWithPath:copy]
+-                    withOptions:argc == 3 ? @{@"CFBundleIdentifier": @(argv[1]), @"ApplicationType": @"User"} :
+-                        @{@"ApplicationType": @"User"} error:&error];
+-            if (!installed) NSLog(@"Install failed: %@", error);
+-        } @catch (NSException *exception) {
+-            NSLog(@"Install exception: %@", exception);
+-        } @finally {
+-            [files removeItemAtPath:directory error:NULL];
+-        }
+-        return installed ? 0 : 1;
++        if (argc != 2) { fprintf(stderr, "usage: unixnu-appinst FILE.ipa\n"); return 2; }
++        setbuf(stdout, NULL);
++        if (getuid() == 0 && (setgid(501) || setuid(501))) { perror("setuid"); return 5; }   // installcoordinationd is found by mobile only
++        dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW);
++        dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
++        Class ix = NSClassFromString(@"IXAppInstallCoordinator"), mo = NSClassFromString(@"MIInstallOptions");
++        SEL s = NSSelectorFromString(@"installApplication:consumeSource:options:completion:");
++        printf("coordinator %d options %d\n", [ix respondsToSelector:s], mo != nil);
++        if (![ix respondsToSelector:s]) return 3;
++        NSString *dir = [@"/private/var/tmp" stringByAppendingPathComponent:NSUUID.UUID.UUIDString], *copy = [dir stringByAppendingPathComponent:@"install.ipa"];
++        NSFileManager *fm = NSFileManager.defaultManager; NSError *e = nil;
++        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions: @0755} error:&e] ||
++            ![fm copyItemAtPath:@(argv[1]) toPath:copy error:&e]) { printf("%s\n", e.description.UTF8String); return 4; }
++        id options = [[mo alloc] init];
++        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(options, NSSelectorFromString(@"setInstallTargetType:"), 1);   // an app
++        ((void (*)(id, SEL, BOOL))objc_msgSend)(options, NSSelectorFromString(@"setUserInitiated:"), YES);
++        __block int rc = 1; dispatch_semaphore_t done = dispatch_semaphore_create(0);
++        ((void (*)(id, SEL, id, BOOL, id, id))objc_msgSend)(ix, s, [NSURL fileURLWithPath:copy], NO, options, ^(__unsafe_unretained id a, __unsafe_unretained id b) {
++            printf("answer: %s\n  and: %s\n", say(a).UTF8String, say(b).UTF8String);
++            rc = [a isKindOfClass:NSError.class] || (b && malloc_size((__bridge const void *)b) && [b isKindOfClass:NSError.class]);
++            dispatch_semaphore_signal(done);
++        });
++        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 240 * NSEC_PER_SEC))) printf("no answer in 240 s\n");
++        [fm removeItemAtPath:dir error:NULL];
++        printf(rc ? "NOT installed\n" : "installed\n"); return rc;
+     }
+ }
+diff --git a/tools/ios27/appsync/build.py b/tools/ios27/appsync/build.py
+index c6cec247..32389891 100755
+--- a/tools/ios27/appsync/build.py
++++ b/tools/ios27/appsync/build.py
+@@ -103,8 +103,9 @@ def build(os_root, output, pagesize=None, arch=None, skip_ldid=False):
+         entitlement_file = work / 'appinst-entitlements.plist'
+         entitlement_file.write_bytes(plistlib.dumps({
+             'application-identifier': 'org.unixnu.appinst', 'platform-application': True,
+-            'com.apple.private.mobileinstall.allowedSPI': ['Install', 'InstallForLaunchServices'],
+-            'com.apple.security.exception.mach-lookup.global-name': ['com.apple.mobile.installd']}))
++            'com.apple.private.InstallCoordination.allowed': True, 'com.apple.private.security.no-sandbox': True,
++            'com.apple.private.mobileinstall.allowedSPI': ['Install', 'InstallForLaunchServices', 'Lookup', 'InstallForInstallCoordination'],
++            'com.apple.security.exception.mach-lookup.global-name': ['com.apple.mobile.installd', 'com.apple.installcoordinationd']}))
+         sign(work / 'libexec/unixnu-appinst', 'org.unixnu.appinst', entitlement_file, pagesize=ps)
+         originals = {}
+         system_executables = {}
 diff --git a/tools/ios27/camera/build.sh b/tools/ios27/camera/build.sh
 index 1d8e9a52..8309ae59 100755
 --- a/tools/ios27/camera/build.sh
@@ -2407,17 +3942,17 @@ index 00000000..9121f02c
 +}
 diff --git a/tools/ios27/cmdline/star2lte-s9plus.txt b/tools/ios27/cmdline/star2lte-s9plus.txt
 new file mode 100644
-index 00000000..bcac9291
+index 00000000..948cd9ac
 --- /dev/null
 +++ b/tools/ios27/cmdline/star2lte-s9plus.txt
 @@ -0,0 +1 @@
-+lowmem=1 mfc=5 sbgl=0 sbmtl=1 ui31=1 sweetfb_lh=1702 wifi_pcie=6 brcmfmac=8 sbshot=0 sta_rejoin=3 sweetwdog=60 stargpu_mv=950 cam_s9=7 cam_s9_rear=1 cam_s9_tele=1 ufsroot=USERDATA sweetsurfdim=16777216 sweetfb_align=1 backlight=1 fb_pacing=1 pd_off=0 mif_dark=0 amp=3 ufsmulti=1 ufswait=1 bank2_mb=4056 sweetpanic=1
++lowmem=1 mfc=5 sbgl=0 sbmtl=1 ui31=1 sweetfb_lh=1702 wifi_pcie=6 brcmfmac=8 sbshot=0 sta_rejoin=3 sweetwdog=60 stargpu_mv=950 cam_s9=7 cam_s9_rear=1 cam_s9_tele=1 ufsroot=USERDATA sweetsurfdim=16777216 sweetfb_align=1 backlight=1 fb_pacing=1 pd_off=0 mif_dark=0 amp=3 ufsmulti=1 ufswait=1 bank2_mb=4056 sweetpanic=1 usb_msc=1
 diff --git a/tools/ios27/fullroot/steps.d/99-zs9plus.sh b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
 new file mode 100755
-index 00000000..8b1feb72
+index 00000000..07377f39
 --- /dev/null
 +++ b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,107 @@
 +#!/bin/bash
 +# 99-zs9plus.sh ROOT [undo] : what the Galaxy S9+ port adds to the root: its libraries, looksmgr (resolution, Liquid Glass, transparency,
 +# motion) as a built-in application, four channels for the microphone, Bluetooth that can be switched off, and the shared cache's small changes. Runs last.
@@ -2458,8 +3993,8 @@ index 00000000..8b1feb72
 +BT=usr/sbin/bluetoothd
 +BT1="$((0x30c54c)) 3f01007124194b7a41000054c0035fd6003140f900001fd6 3f01007124194b7a80050054003140f9000500b400001fd6"
 +BT2="$((0x635754)) 40020035 1f2003d5"
-+# glass_env set|unset: SpringBoard's start with the glass switch on, in launchd's list of services
-+glass_env() {
++# services set|unset, in launchd's list of services: SpringBoard's start with the glass switch on, and usbdropd (files over the cable)
++services() {
 +	local f=$R/System/Library/xpc/launchd.plist
 +	[[ -f $f ]] || feature_die "no launchd.plist on the root"
 +	python3 - "$f" "$1" <<-'E'
@@ -2468,10 +4003,16 @@ index 00000000..8b1feb72
 +	raw = open(f, 'rb').read(); d = plistlib.loads(raw)
 +	job = d['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.SpringBoard.plist']
 +	env = job.setdefault('EnvironmentVariables', {})
++	usb = '/System/Library/LaunchDaemons/com.hakios.usbdropd.plist'
 +	if how == 'set':
 +	    env['FEATUREFLAGS_ENABLED'] = 'SwiftUI/Solarium'
++	    log = '/private/var/mobile/usbdropd.log'
++	    d['LaunchDaemons'][usb] = {'Label': 'com.hakios.usbdropd', 'ProgramArguments': ['/usr/libexec/usbdropd'], 'RunAtLoad': True,
++	        'KeepAlive': {'SuccessfulExit': False}, 'ThrottleInterval': 10, 'ProcessType': 'Interactive',
++	        'StandardOutPath': log, 'StandardErrorPath': log}
 +	else:
 +	    env.pop('FEATUREFLAGS_ENABLED', None)
++	    d['LaunchDaemons'].pop(usb, None)
 +	if not env:
 +	    del job['EnvironmentVariables']
 +	out = plistlib.dumps(d, fmt=plistlib.FMT_BINARY if raw[:6] == b'bplist' else plistlib.FMT_XML)
@@ -2497,7 +4038,8 @@ index 00000000..8b1feb72
 +	install -d -m 0755 "$R/private/var/db"
 +	echo "$SIZE" > "$R/private/var/db/hakios-screen"; chmod 0644 "$R/private/var/db/hakios-screen"
 +	own 501:501 "$R/private/var/db/hakios-screen"  # looksmgr runs as mobile and writes this file
-+	glass_env set
++	feature_put "$FEATURE_OUT/usbdropd" "$R/usr/libexec/usbdropd" 0755
++	services set
 +	install -d -m 0755 "$R/$FLAGS"
 +	printf '%s' "$NOGLASS" > "$R/private/var/db/noglass"
 +	printf '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Solarium</key><dict><key>Enabled</key><%s/></dict></dict></plist>' \
@@ -2513,7 +4055,7 @@ index 00000000..8b1feb72
 +	words $VA $(swapped $VAW); words $BT $(swapped $BT1); words $BT $(swapped $BT2)
 +	feature_uninject /usr/lib/v.dylib; feature_uninject /usr/lib/o.dylib
 +	for l in $LIBS; do rm -f "$R/usr/lib/$l.dylib"; done
-+	glass_env unset
++	services unset; rm -f "$R/usr/libexec/usbdropd"
 +	rm -rf "$R/Applications/looksmgr.app" "$R/private/var/db/hakios-screen" "$R/private/var/db/noglass" "$R/$FLAGS/SwiftUI.plist"
 +	feature_say "undone (90-sensors.sh and 95-video.sh put their own libraries back when run again)"
 +}
@@ -3165,10 +4707,10 @@ index 439d7115..de21c10a 100755
  pull() { # pull PARTITION OUT : copy a partition to the Mac and compare SHA-256
 diff --git a/tools/ios27/s9plus/build.sh b/tools/ios27/s9plus/build.sh
 new file mode 100755
-index 00000000..25bd4cae
+index 00000000..b93c0ccf
 --- /dev/null
 +++ b/tools/ios27/s9plus/build.sh
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,40 @@
 +#!/bin/bash
 +# tools/ios27/s9plus/build.sh OUT: the S9+'s own libraries and looksmgr, built with the builder's Xcode (DEVELOPER_DIR) into OUT.
 +#   o.dylib     backboardd: the GPU driver's two threads at the compositor's priority; loads o27.dylib
@@ -3178,6 +4720,7 @@ index 00000000..25bd4cae
 +#   qo.dylib    SpringBoard (loaded by s9sb.dylib): an app opens at once, from its last picture (off: /private/var/db/qo.off); the apps used most are started asleep after a boot (off: /private/var/db/prewarm.off)
 +#   nq.dylib    SpringBoard (loaded by s9sb.dylib): the notification shade follows the finger at once (off: /private/var/db/nq.off)
 +#   s9sb.dylib  SpringBoard; kb.dylib  apps with a keyboard (both inserted by the kernel itself)
++#   usbdropd    files over the USB cable (kernel: usb_msc=1), from baxino/scion-kernel, here with iOS's own installer for .ipa files
 +#   looksmgr.app and looksmgr.ipa
 +set -euo pipefail
 +H=$(cd "$(dirname "$0")" && pwd); T=$H/..; O=${1:?usage: build.sh OUT}; mkdir -p "$O"; O=$(cd "$O" && pwd)
@@ -3200,12 +4743,14 @@ index 00000000..25bd4cae
 +lib nq -fobjc-arc -w $APPLE "$H/nq.m"
 +# shellcheck disable=SC2086
 +lib kb -fobjc-arc -w $APPLE "$H/kb.m"
++cc -Wno-unused-function -framework CoreFoundation -lz -o "$O/usbdropd" "$H/usbdrop/usbdropd.c"
++codesign -f -s - --pagesize 4096 --entitlements "$H/usbdrop/usbdropd.entitlements" "$O/usbdropd" 2>/dev/null
 +A=$O/looksmgr.app; rm -rf "$A" "$O/Payload" "$O/looksmgr.ipa"; mkdir -p "$A"
 +cp "$H/looksmgr/Info.plist" "$H"/looksmgr/Icon@*.png "$A/"
 +cc -fobjc-arc -framework UIKit -framework Foundation -o "$A/looksmgr" "$H/looksmgr/main.m"
 +codesign -f -s - --pagesize 4096 --entitlements "$H/looksmgr/ent.plist" "$A" 2>/dev/null
 +mkdir "$O/Payload"; cp -R "$A" "$O/Payload/"; (cd "$O" && COPYFILE_DISABLE=1 zip -qrX looksmgr.ipa Payload); rm -rf "$O/Payload"
-+(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib ng.dylib qo.dylib nq.dylib s9sb.dylib kb.dylib looksmgr.ipa)
++(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib ng.dylib qo.dylib nq.dylib s9sb.dylib kb.dylib usbdropd looksmgr.ipa)
 diff --git a/tools/ios27/s9plus/cache-patches.py b/tools/ios27/s9plus/cache-patches.py
 new file mode 100755
 index 00000000..3ad6b350
@@ -4086,10 +5631,10 @@ index 00000000..f41288a3
 +	dispatch_async(dispatch_get_main_queue(),^{const char *k="SBCoverSheetSlidingViewController";nhook(k,"_presentGestureBeganWithGestureRecognizer:",n_pb,&o_pb);nhook(k,"_dismissGestureBeganWithGestureRecognizer:",n_db,&o_db);nhook(k,"_positionSubviewsForContentFrame:forPresentationValue:",n_ps,&o_ps); nhook(k,"_commitTransitionToAppeared:animated:",n_cm,&o_cm);NG("ready");});}
 diff --git a/tools/ios27/s9plus/qo.m b/tools/ios27/s9plus/qo.m
 new file mode 100644
-index 00000000..ac0ea4db
+index 00000000..9ede6a43
 --- /dev/null
 +++ b/tools/ios27/s9plus/qo.m
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,128 @@
 +// qo.dylib: an app opens at once. SpringBoard needs about 250 ms of its main thread before its own zoom starts; the zoom shown here is given to the compositor (another process) in the tap itself, with the app's last picture,
 +// and runs by itself while SpringBoard works underneath. Taken away when the real transition has ended.
 +#import <UIKit/UIKit.h>
@@ -4106,7 +5651,7 @@ index 00000000..ac0ea4db
 +#define OB(o,x) ((id(*)(id,SEL))objc_msgSend)(o,S(x))
 +static FILE *lg;static double T0;
 +#define LG(...) do{if(lg){fprintf(lg,"%.1f ",(CACurrentMediaTime()-T0)*1e3);fprintf(lg,__VA_ARGS__);fputc('\n',lg);}}while(0)
-+static UIWindow *win;static CALayer *clip;static unsigned gen;static double tap;static NSString *opening;static BOOL mine;
++static UIWindow *win;static CALayer *clip;static unsigned gen;static double tap;static NSString *opening;static BOOL mine,expect,began,overapp;
 +static NSCache *pics;static dispatch_queue_t q;
 +static void hook(const char *k,const char *n,void *f,void *o){Class c=objc_getClass(k);Method m=c?class_getInstanceMethod(c,S(n)):0;if(!m){LG("no %s %s",k,n);return;}*(IMP*)o=method_getImplementation(m);if(!class_addMethod(c,S(n),(IMP)f,method_getTypeEncoding(m)))method_setImplementation(class_getInstanceMethod(c,S(n)),(IMP)f);}
 +static id app(NSString *b){id c=OB(objc_getClass("SBApplicationController"),"sharedInstance");return b&&c?((id(*)(id,SEL,id))objc_msgSend)(c,S("applicationWithBundleIdentifier:"),b):nil;}
@@ -4127,19 +5672,23 @@ index 00000000..ac0ea4db
 +static NSString *key(NSString *b,NSInteger st){return [NSString stringWithFormat:@"%@/%ld",b,(long)st];}
 +static void load(UIView *iv){NSString *b=bid(iv);if(!b||!app(b))return;NSInteger st=UIScreen.mainScreen.traitCollection.userInterfaceStyle;CGSize z=UIScreen.mainScreen.bounds.size;NSString *k=key(b,st);
 +	dispatch_async(q,^{double t=CACurrentMediaTime();UIImage *i=picture(b,st,z);if(!i)i=(id)NSNull.null;else{UIImage *d=[i imageByPreparingForDisplay];if(d)i=d;}[pics setObject:i forKey:k];LG("picture of %s %s in %.1f ms",b.UTF8String,i==(id)NSNull.null?"none":"ready",(CACurrentMediaTime()-t)*1e3);});}
-+static void gone(const char *why,double fade){if(!clip)return;CALayer *c=clip;UIWindow *w=win;clip=nil;opening=nil;unsigned g=++gen;LG("away: %s",why);
++static void gone(const char *why,double fade){if(!clip)return;CALayer *c=clip;UIWindow *w=win;clip=nil;opening=nil;expect=NO;unsigned g=++gen;LG("away: %s",why);
 +	if(fade<=0){w.hidden=YES;[c removeFromSuperlayer];return;}
 +	[CATransaction begin];[CATransaction setCompletionBlock:^{[c removeFromSuperlayer];if(g==gen)w.hidden=YES;}];
 +	CABasicAnimation *a=[CABasicAnimation animationWithKeyPath:@"opacity"];a.fromValue=@1;a.toValue=@0;a.duration=fade;c.opacity=0;[c addAnimation:a forKey:@"o"];[CATransaction commit];}
 +static CASpringAnimation *spring(NSString *k,id a,id b){CASpringAnimation *s=[CASpringAnimation animationWithKeyPath:k];s.fromValue=a;s.toValue=b;s.mass=1;double w=2*M_PI/.36;s.stiffness=w*w;s.damping=2*w*.95;s.duration=s.settlingDuration;return s;}
++static void window(UIWindowScene *s){if(win)return;win=[[UIWindow alloc]initWithWindowScene:s];win.userInteractionEnabled=NO;win.backgroundColor=nil;win.windowLevel=UIWindowLevelStatusBar-2;win.rootViewController=[UIViewController new];win.rootViewController.view.hidden=YES;}
++/* nothing may leave the picture there: 1.5 s if no transition has begun, 3.2 s in any case */
++static void limits(void){unsigned g=gen;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==gen&&!began)gone("nothing began",.1);});
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(3.2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==gen)gone("time",.1);});}
 +static BOOL start_zoom(UIView *iv){
 +	NSString *b=bid(iv);UIWindow *iw=iv.window;if(!b||!iw||clip||UIAccessibilityIsReduceMotionEnabled())return NO;
 +	if([iv respondsToSelector:S("isEditing")]&&((BOOL(*)(id,SEL))objc_msgSend)(iv,S("isEditing")))return NO;
 +	UIScreen *sc=iw.screen;CGSize z=sc.bounds.size;if(z.width>z.height)return NO;
 +	dispatch_sync(q,^{});UIImage *i=[pics objectForKey:key(b,sc.traitCollection.userInterfaceStyle)];if(!i||i==(id)NSNull.null){LG("no picture of %s",b.UTF8String);return NO;}
 +	CGRect f=((CGRect(*)(id,SEL))objc_msgSend)(iv,S("iconImageFrame"));f=[iv convertRect:f toView:nil];if(f.size.width<20||f.size.width>200||fabs(f.size.width-f.size.height)>2)return NO;
-+	if(!win){win=[[UIWindow alloc]initWithWindowScene:iw.windowScene];win.userInteractionEnabled=NO;win.backgroundColor=nil;win.windowLevel=UIWindowLevelStatusBar-2;win.rootViewController=[UIViewController new];win.rootViewController.view.hidden=YES;}
-+	gen++;opening=b;tap=CACurrentMediaTime();
++	window(iw.windowScene);
++	gen++;opening=b;began=overapp=NO;tap=CACurrentMediaTime();
 +	[CATransaction begin];[CATransaction setDisableActions:YES];
 +	double k=f.size.width/z.width;CALayer *c=[CALayer layer],*p=[CALayer layer],*ic=[CALayer layer];
 +	c.masksToBounds=YES;c.cornerCurve=kCACornerCurveContinuous;c.bounds=(CGRect){0,0,z};c.position=(CGPoint){z.width/2,z.height/2};c.cornerRadius=0;
@@ -4153,15 +5702,47 @@ index 00000000..ac0ea4db
 +	[p addAnimation:spring(@"transform.scale",@(k),@1) forKey:@"s"];[ic addAnimation:spring(@"transform.scale",@(k),@1) forKey:@"s"];
 +	CABasicAnimation *o=[CABasicAnimation animationWithKeyPath:@"opacity"];o.fromValue=@1;o.toValue=@0;o.duration=.16;[ic addAnimation:o forKey:@"o"];
 +	[CATransaction commit];[CATransaction flush];
-+	unsigned g=gen;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==gen)gone("time",.1);});
++	limits();
 +	LG("zoom %s from %.0f %.0f %.0f",b.UTF8String,f.origin.x,f.origin.y,f.size.width);return YES;}
-+static void off(const char *why,double at){double w=at-CACurrentMediaTime();unsigned g=gen;if(w<=0)gone(why,.1);else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(w*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==gen)gone(why,.1);});}
++/* an app that was not running draws its first picture late: until then the old one stays, not a black screen */
++static NSString *owner(id s){id p=[s respondsToSelector:S("clientProcess")]?OB(s,"clientProcess"):nil;return [p respondsToSelector:S("bundleIdentifier")]?OB(p,"bundleIdentifier"):nil;}
++static id scenes(BOOL(^t)(id)){id m=OB(objc_getClass("FBSceneManager"),"sharedInstance");return m?((id(*)(id,SEL,id))objc_msgSend)(m,S("scenesPassingTest:"),t):nil;}
++static BOOL front(id s){id t=OB(s,"settings");return [t respondsToSelector:S("isForeground")]&&((BOOL(*)(id,SEL))objc_msgSend)(t,S("isForeground"));}
++static BOOL drawn(NSString *b){@try{BOOL any=NO;for(id s in scenes(^BOOL(id s){return [owner(s) isEqual:b]&&front(s);})){any=YES;if(((NSInteger(*)(id,SEL))objc_msgSend)(s,S("contentState"))==2)return YES;}if(!any)LG("no scene of %s",b.UTF8String);return NO;}@catch(NSException *e){LG("drawn: %s",e.reason.UTF8String);return YES;}}
++static void off(const char *why,double at){unsigned g=gen;double w=at-CACurrentMediaTime();dispatch_block_t f=^{if(g!=gen||!clip)return;if(drawn(opening))gone(why,.1);else off(why,CACurrentMediaTime()+.04);};
++	if(w<=0)f();else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(w*NSEC_PER_SEC)),dispatch_get_main_queue(),f);}
++/* asked for by Search, a notification or another app: no icon to grow from. Over the Home Screen it comes up from the middle, over another app from the right, as iOS does */
++static BOOL yes(id o,const char *n){return o&&[o respondsToSelector:S(n)]&&((BOOL(*)(id,SEL))objc_msgSend)(o,S(n));}
++static BOOL start_plain(NSString *b){
++	if(!b||clip||UIAccessibilityIsReduceMotionEnabled()||!app(b))return NO;id sb=UIApplication.sharedApplication;
++	if([sb respondsToSelector:S("activeInterfaceOrientation")]&&((NSInteger(*)(id,SEL))objc_msgSend)(sb,S("activeInterfaceOrientation"))!=1)return NO;
++	id lk=OB(objc_getClass("SBLockScreenManager"),"sharedInstance");if(yes(lk,"isUILocked")||yes(lk,"isLockScreenVisible")||yes(lk,"isLockScreenActive")){LG("locked");return NO;}
++	NSString *fb=nil;for(id s in scenes(^BOOL(id s){return [OB(s,"identifier") hasPrefix:@"sceneID:"]&&front(s);})){NSString *o=owner(s);if([o isEqual:b])return NO;if(app(o)&&![o isEqual:@"com.apple.Spotlight"])fb=o;}
++	UIWindowScene *ws=nil;UIScreen *sc=UIScreen.mainScreen;for(UIScene *s in UIApplication.sharedApplication.connectedScenes)if([s isKindOfClass:UIWindowScene.class]&&((UIWindowScene*)s).screen==sc&&((UIWindowScene*)s).windows.count){ws=(id)s;break;}
++	CGSize z=sc.bounds.size;if(!ws||z.width>z.height)return NO;NSInteger st=sc.traitCollection.userInterfaceStyle;dispatch_sync(q,^{});
++	UIImage *i=[pics objectForKey:key(b,st)];if(!i||i==(id)NSNull.null)i=picture(b,st,z);if(!i){LG("no picture of %s",b.UTF8String);return NO;}
++	window(ws);gen++;opening=b;began=NO;overapp=fb!=nil;tap=CACurrentMediaTime();expect=YES;
++	[CATransaction begin];[CATransaction setDisableActions:YES];CALayer *c=[CALayer layer];c.masksToBounds=YES;c.cornerCurve=kCACornerCurveContinuous;c.contents=(id)i.CGImage;c.bounds=(CGRect){0,0,z};c.position=(CGPoint){z.width/2,z.height/2};
++	[win.layer addSublayer:c];win.hidden=NO;clip=c;
++	if(fb)[c addAnimation:spring(@"position.x",@(z.width*1.5),@(z.width/2)) forKey:@"p"];
++	else{[c addAnimation:spring(@"transform.scale",@.7,@1) forKey:@"s"];[c addAnimation:spring(@"cornerRadius",@44,@0) forKey:@"r"];CABasicAnimation *o=[CABasicAnimation animationWithKeyPath:@"opacity"];o.fromValue=@0;o.toValue=@1;o.duration=.14;[c addAnimation:o forKey:@"o"];}
++	[CATransaction commit];[CATransaction flush];limits();
++	LG("shown %s over %s",b.UTF8String,fb?fb.UTF8String:"home");return YES;}
 +static double lasttap;static void used(NSString*);
++static NSString *asked;static void(*o_hr)(id,SEL,id,id,id);
++static void n_hr(id s,SEL c,id sv,id rq,void(^done)(id)){NSString *b=OB(rq,"bundleIdentifier");NSDictionary *op=OB(rq,"options");op=[op isKindOfClass:NSDictionary.class]?op:([op respondsToSelector:S("dictionary")]?OB(op,"dictionary"):nil);
++	BOOL sus=[op[@"__ActivateSuspended"] boolValue];LG("asked for %s%s",b.UTF8String,sus?" asleep":"");
++	asked=b;o_hr(s,c,sv,rq,done);LG("asking returned");if(clip&&!expect&&!overapp&&opening&&[opening isEqual:b])off("covered",MAX(tap+.42,CACurrentMediaTime()+.25));}
 +static void(*o_launch)(id,SEL,id,id,NSInteger);
 +static void n_launch(id s,SEL c,id iv,id a,NSInteger m){LG("tap");lasttap=CACurrentMediaTime();used(bid(iv));if(access("/private/var/db/qo.off",0))@try{start_zoom(iv);}@catch(NSException *e){LG("zoom: %s",e.reason.UTF8String);}mine=YES;o_launch(s,c,iv,a,m);mine=NO;LG("launch returned");if(clip)off("covered",MAX(tap+.42,CACurrentMediaTime()+.25));}
 +static void(*o_tb)(UIView*,SEL,id,id);static void n_tb(UIView *s,SEL c,id t,id e){load(s);o_tb(s,c,t,e);}
 +static void(*o_end)(id,SEL,id);static void n_end(id s,SEL c,id e){o_end(s,c,e);LG("transition ended");if(!clip)return;off("transition",tap+.42);}
-+static void(*o_begin)(id,SEL,id);static void n_begin(id s,SEL c,id t){if(clip&&!mine)gone("another transition",0);o_begin(s,c,t);LG("transition begins");}
++static void(*o_begin)(id,SEL,id);static void n_begin(id s,SEL c,id t){if(clip)began=YES;if(clip&&!mine){if(expect)expect=NO;else gone("another transition",0);}o_begin(s,c,t);LG("transition begins");}
++static void(*o_ho)(id,SEL,id,id,id,id,id);
++static void n_ho(id s,SEL c,id a,id op,id st,id org,void(^res)(id)){NSString *b=[a isKindOfClass:NSString.class]?a:asked;NSDictionary *d=[op isKindOfClass:NSDictionary.class]?op:([op respondsToSelector:S("dictionary")]?OB(op,"dictionary"):nil);
++	LG("opening %s (%s), options %s",b.UTF8String,object_getClassName(a),[[d.allKeys componentsJoinedByString:@" "] UTF8String]);
++	if(access("/private/var/db/qo.off",0)&&![d[@"__ActivateSuspended"] boolValue])@try{used(b);lasttap=CACurrentMediaTime();start_plain(b);}@catch(NSException *e){LG("plain: %s",e.reason.UTF8String);}
++	o_ho(s,c,a,op,st,org,res);LG("opening returned");}
 +/* hidden behind the picture, SpringBoard's own zoom need not take its time */
 +static double(*o_resp)(id,SEL),(*o_tresp)(id,SEL);static double n_resp(id s,SEL c){double v=o_resp(s,c);return clip&&v>.06?.06:v;}static double n_tresp(id s,SEL c){double v=o_tresp(s,c);return clip&&v>.06?.06:v;}
 +/* after a start nothing runs yet and a first opening takes seconds: the apps opened most are started asleep, one at a time, while the phone is otherwise quiet (off: /private/var/db/prewarm.off) */
@@ -4181,7 +5762,7 @@ index 00000000..ac0ea4db
 +	pics=[NSCache new];pics.countLimit=5;q=dispatch_queue_create("qo",dispatch_queue_attr_make_with_qos_class(0,QOS_CLASS_USER_INITIATED,0));
 +	dispatch_async(dispatch_get_main_queue(),^{
 +		hook("SBHIconManager","launchFromIconView:withActions:modifierFlags:",n_launch,&o_launch);hook("SBIconView","touchesBegan:withEvent:",n_tb,&o_tb);
-+		hook("SBLayoutStateTransitionCoordinator","endTransitionWithError:",n_end,&o_end);hook("SBLayoutStateTransitionCoordinator","beginTransitionForWorkspaceTransaction:",n_begin,&o_begin);hook("SBFFluidBehaviorSettings","response",n_resp,&o_resp);hook("SBFFluidBehaviorSettings","_effectiveTrackingResponse",n_tresp,&o_tresp);LG("ready");dispatch_after(dispatch_time(DISPATCH_TIME_NOW,40*NSEC_PER_SEC),dispatch_get_main_queue(),^{prewarm_start();});});}
++		hook("SBLayoutStateTransitionCoordinator","endTransitionWithError:",n_end,&o_end);hook("SBLayoutStateTransitionCoordinator","beginTransitionForWorkspaceTransaction:",n_begin,&o_begin);hook("SBFFluidBehaviorSettings","response",n_resp,&o_resp);hook("SBFFluidBehaviorSettings","_effectiveTrackingResponse",n_tresp,&o_tresp);hook("SBMainWorkspace","systemService:handleOpenApplicationRequest:withCompletion:",n_hr,&o_hr);hook("SBMainWorkspace","_handleOpenApplicationRequest:options:activationSettings:origin:withResult:",n_ho,&o_ho);LG("ready");dispatch_after(dispatch_time(DISPATCH_TIME_NOW,40*NSEC_PER_SEC),dispatch_get_main_queue(),^{prewarm_start();});});}
 diff --git a/tools/ios27/s9plus/s9sb.m b/tools/ios27/s9plus/s9sb.m
 new file mode 100644
 index 00000000..37fafb40
@@ -4484,6 +6065,2635 @@ index 00000000..37fafb40
 +	static dispatch_source_t T;T=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());dispatch_source_set_timer(T,DISPATCH_TIME_NOW,500*NSEC_PER_MSEC,100*NSEC_PER_MSEC);
 +	dispatch_source_set_event_handler(T,^{lbtick();static unsigned last;{char b[8]={0};int fd=open("/private/var/local/oslog/s9sb.off",0);if(fd<0)off=offp=offw=NO;else{read(fd,b,7);close(fd);off=!*b||strchr(b,'g')!=0;offp=!*b||strchr(b,'p')!=0;offw=!*b||strchr(b,'w')!=0;}}if(skipped!=last){last=skipped;fprintf(LOGF,"s9sb: glass kept %u, built %u\n",skipped,done);}});dispatch_resume(T);
 +});}
+diff --git a/tools/ios27/s9plus/usbdrop/fatdrop.h b/tools/ios27/s9plus/usbdrop/fatdrop.h
+new file mode 100644
+index 00000000..8f110131
+--- /dev/null
++++ b/tools/ios27/s9plus/usbdrop/fatdrop.h
+@@ -0,0 +1,293 @@
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * fatdrop.h: the files and directories of a FAT32 volume, read through a callback. For the installer of what a
++ * computer drops onto the phone's USB volume (usbdropd.c); tools/fatdrop_test.c checks it on the build machine. It never
++ * writes. The volume is a computer's work, so nothing in it is trusted: every number is checked, every walk is bounded.
++ * The layout: Microsoft's FAT specification (fatgen103).
++ */
++#ifndef _FATDROP_H_
++#define _FATDROP_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++typedef int (*fatdrop_read_fn)(void *ctx, uint64_t offset, void *to, size_t len);       /* 0: read */
++
++struct fatdrop {
++	fatdrop_read_fn read;
++	void            *ctx;
++	uint32_t        cluster_bytes, root_cluster, cluster_count;
++	uint64_t        fat_at, data_at;        /* byte offsets: the first FAT, cluster 2 */
++};
++
++struct fatdrop_file {
++	char            name[768];              /* UTF-8 */
++	uint32_t        first_cluster, size;
++	uint8_t         attr;                   /* 0x02 hidden, 0x04 system, 0x10 a directory */
++};
++
++static inline uint32_t
++fatdrop_le16(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8;
++}
++
++static inline uint32_t
++fatdrop_le32(const uint8_t *p)
++{
++	return fatdrop_le16(p) | fatdrop_le16(p + 2) << 16;
++}
++
++static inline int
++fatdrop_open(struct fatdrop *v, fatdrop_read_fn read, void *ctx, uint64_t volume_bytes)
++{
++	uint8_t b[512];
++	uint64_t total, reserved, nfats, fat, spc, meta, clusters;
++
++	memset(v, 0, sizeof(*v));
++	v->read = read;
++	v->ctx = ctx;
++	if (volume_bytes < sizeof(b) || read(ctx, 0, b, sizeof(b)) != 0) {
++		return -1;
++	}
++	spc = b[13];
++	reserved = fatdrop_le16(b + 14);
++	nfats = b[16];
++	total = fatdrop_le32(b + 32);
++	fat = fatdrop_le32(b + 36);
++	v->root_cluster = fatdrop_le32(b + 44);
++	if (b[510] != 0x55 || b[511] != 0xaa || fatdrop_le16(b + 11) != 512 || spc == 0 || spc > 128 || (spc & (spc - 1)) != 0 ||
++	    reserved == 0 || nfats == 0 || nfats > 2 || fatdrop_le16(b + 17) != 0 || fatdrop_le16(b + 22) != 0 || fat == 0 ||
++	    total > volume_bytes / 512) {
++		return -1;
++	}
++	meta = reserved + nfats * fat;
++	if (total <= meta) {
++		return -1;
++	}
++	clusters = (total - meta) / spc;
++	if (clusters > fat * 128 - 2) {
++		clusters = fat * 128 - 2;       /* no more than the FAT has entries for */
++	}
++	if (clusters > 0x0ffffff0u) {
++		return -1;
++	}
++	v->cluster_count = (uint32_t)clusters;
++	v->cluster_bytes = (uint32_t)spc * 512;
++	v->fat_at = reserved * 512;
++	v->data_at = meta * 512;
++	return v->root_cluster >= 2 && v->root_cluster - 2 < v->cluster_count ? 0 : -1;
++}
++
++/* 1: *next is the chain's next cluster; 0: the chain ends; -1: it is broken */
++static inline int
++fatdrop_next_cluster(struct fatdrop *v, uint32_t cluster, uint32_t *next)
++{
++	uint8_t e[4];
++	uint32_t n;
++
++	if (cluster < 2 || cluster - 2 >= v->cluster_count || v->read(v->ctx, v->fat_at + (uint64_t)cluster * 4, e, 4) != 0) {
++		return -1;
++	}
++	n = fatdrop_le32(e) & 0x0fffffffu;
++	if (n >= 0x0ffffff8u) {
++		return 0;
++	}
++	if (n < 2 || n - 2 >= v->cluster_count) {
++		return -1;
++	}
++	*next = n;
++	return 1;
++}
++
++static inline uint8_t
++fatdrop_sum(const uint8_t name[11])
++{
++	uint8_t sum = 0;
++
++	for (int i = 0; i < 11; i++) {
++		sum = (uint8_t)(((sum & 1) << 7) + (sum >> 1) + name[i]);
++	}
++	return sum;
++}
++
++static inline void
++fatdrop_utf8(const uint16_t *u, size_t n, char *out, size_t cap)
++{
++	size_t at = 0;
++
++	for (size_t i = 0; i < n && u[i] != 0 && at + 5 <= cap; i++) {
++		uint32_t c = u[i];
++
++		if (c >= 0xd800 && c < 0xdc00 && i + 1 < n && u[i + 1] >= 0xdc00 && u[i + 1] < 0xe000) {
++			c = 0x10000 + ((c - 0xd800) << 10) + (u[++i] - 0xdc00u);
++		} else if (c >= 0xd800 && c < 0xe000) {
++			c = '?';                        /* half a pair */
++		}
++		if (c < 0x80) {
++			out[at++] = (char)c;
++		} else if (c < 0x800) {
++			out[at++] = (char)(0xc0 | c >> 6);
++			out[at++] = (char)(0x80 | (c & 0x3f));
++		} else if (c < 0x10000) {
++			out[at++] = (char)(0xe0 | c >> 12);
++			out[at++] = (char)(0x80 | (c >> 6 & 0x3f));
++			out[at++] = (char)(0x80 | (c & 0x3f));
++		} else {
++			out[at++] = (char)(0xf0 | c >> 18);
++			out[at++] = (char)(0x80 | (c >> 12 & 0x3f));
++			out[at++] = (char)(0x80 | (c >> 6 & 0x3f));
++			out[at++] = (char)(0x80 | (c & 0x3f));
++		}
++	}
++	out[at] = 0;
++}
++
++static inline void
++fatdrop_short_name(const uint8_t *e, char *out)
++{
++	size_t at = 0, base = 8, ext = 3;
++
++	while (base > 0 && e[base - 1] == ' ') {
++		base--;
++	}
++	while (ext > 0 && e[8 + ext - 1] == ' ') {
++		ext--;
++	}
++	for (size_t i = 0; i < base + ext; i++) {
++		uint8_t c = i < base ? e[i] : e[8 + i - base];
++		bool lower = (e[12] & (i < base ? 0x08 : 0x10)) != 0;
++
++		if (i == base) {
++			out[at++] = '.';
++		}
++		/* the code page is not known: anything past ASCII is a question mark */
++		out[at++] = c >= 'A' && c <= 'Z' && lower ? (char)(c + 32) : c < 0x20 || c > 0x7e ? '?' : (char)c;
++	}
++	out[at] = 0;
++}
++
++/* everything in the directory at cluster (0: the root) but its dot entries to each(); what it returns, if not 0, ends the walk. -1: the directory is broken */
++static inline int
++fatdrop_list(struct fatdrop *v, uint32_t cluster, int (*each)(void *ctx, const struct fatdrop_file *f), void *each_ctx)
++{
++	static const uint8_t at[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++	uint16_t name[260];
++	uint8_t sector[512], sum = 0;
++	int due = 0, units = 0;         /* due: the long name's next piece; 0 with units set: all are here */
++
++	if (cluster == 0) {
++		cluster = v->root_cluster;
++	}
++	if (cluster < 2 || cluster - 2 >= v->cluster_count) {
++		return -1;
++	}
++	for (int walked = 0; walked < 1024; walked++) {
++		for (uint32_t off = 0; off < v->cluster_bytes; off += sizeof(sector)) {
++			if (v->read(v->ctx, v->data_at + (uint64_t)(cluster - 2) * v->cluster_bytes + off, sector, sizeof(sector)) != 0) {
++				return -1;
++			}
++			for (const uint8_t *e = sector; e < sector + sizeof(sector); e += 32) {
++				struct fatdrop_file f;
++				int r;
++
++				if (e[0] == 0) {
++					return 0;
++				}
++				if (e[0] == 0xe5) {
++					units = 0;
++					continue;
++				}
++				if ((e[11] & 0x3f) == 0x0f) {
++					int n = e[0] & 0x1f;
++
++					if (e[0] & 0x40) {
++						units = n >= 1 && n <= 20 ? n * 13 : 0;
++						due = n;
++						sum = e[13];
++					}
++					if (units == 0 || n != due || n == 0 || e[13] != sum) {
++						units = 0;
++						continue;
++					}
++					for (int i = 0; i < 13; i++) {
++						name[(n - 1) * 13 + i] = (uint16_t)fatdrop_le16(e + at[i]);
++					}
++					due--;
++					continue;
++				}
++				if ((e[11] & 0x08) == 0 && e[0] != '.') {
++					memset(&f, 0, sizeof(f));
++					if (units != 0 && due == 0 && fatdrop_sum(e) == sum) {
++						fatdrop_utf8(name, (size_t)units, f.name, sizeof(f.name));
++					} else {
++						fatdrop_short_name(e, f.name);
++					}
++					f.first_cluster = fatdrop_le16(e + 20) << 16 | fatdrop_le16(e + 26);
++					f.size = fatdrop_le32(e + 28);
++					f.attr = e[11];
++					r = each(each_ctx, &f);
++					if (r != 0) {
++						return r;
++					}
++				}
++				units = 0;
++			}
++		}
++		int r = fatdrop_next_cluster(v, cluster, &cluster);
++
++		if (r <= 0) {
++			return r;
++		}
++	}
++	return -1;
++}
++
++/* the file's bytes to sink(), in order; buf holds at least a cluster. -1: the chain does not hold the file */
++static inline int
++fatdrop_extract(struct fatdrop *v, const struct fatdrop_file *f, int (*sink)(void *ctx, const void *data, size_t len), void *sink_ctx,
++    void *buf, size_t buf_len)
++{
++	uint64_t left = f->size;
++	uint32_t cluster = f->first_cluster;
++
++	if (left != 0 && buf_len < v->cluster_bytes) {
++		return -1;
++	}
++	while (left != 0) {
++		uint32_t first = cluster, next = 0;
++		uint64_t run = v->cluster_bytes, n;
++		int r = 0;
++
++		if (cluster < 2 || cluster - 2 >= v->cluster_count) {
++			return -1;
++		}
++		/* clusters that lie one after another are read at once */
++		while (run < left) {
++			r = fatdrop_next_cluster(v, cluster, &next);
++			if (r <= 0) {
++				return -1;              /* the chain ends before the file does */
++			}
++			if (next != cluster + 1 || run + v->cluster_bytes > buf_len) {
++				break;
++			}
++			cluster = next;
++			run += v->cluster_bytes;
++		}
++		n = run < left ? run : left;
++		if (v->read(v->ctx, v->data_at + (uint64_t)(first - 2) * v->cluster_bytes, buf, (size_t)n) != 0) {
++			return -1;
++		}
++		r = sink(sink_ctx, buf, (size_t)n);
++		if (r != 0) {
++			return r;
++		}
++		left -= n;
++		cluster = next;
++	}
++	return 0;
++}
++
++#endif /* _FATDROP_H_ */
+diff --git a/tools/ios27/s9plus/usbdrop/ipazip.h b/tools/ios27/s9plus/usbdrop/ipazip.h
+new file mode 100644
+index 00000000..70b6a6b2
+--- /dev/null
++++ b/tools/ios27/s9plus/usbdrop/ipazip.h
+@@ -0,0 +1,470 @@
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * ipazip.h: the application bundle out of an .ipa (a ZIP file), for usbdropd.c; tools/ipazip_test.c checks it on the build
++ * machine. It runs as root on a file from anywhere, so the archive is not trusted: every offset is checked against the file,
++ * every path is walked a component at a time without following links, links are made last and may not lead out of the
++ * bundle, and a file is only good with its size and its CRC. The format: PKWARE's APPNOTE.TXT. No ZIP64: 4 GB is the limit.
++ */
++#ifndef _IPAZIP_H_
++#define _IPAZIP_H_
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <zlib.h>
++
++#define IPAZIP_BUF      (256u * 1024u)
++#define IPAZIP_DEPTH    64                      /* directories in one another; tree_at.h has to be able to delete them */
++
++struct ipazip {
++	int             fd;
++	uint64_t        size;
++	uint8_t         *dir;                   /* the central directory */
++	uint32_t        dir_len, entries;
++	char            app[256];               /* "Name.app" */
++	char            error[200];
++};
++
++struct ipazip_entry {
++	uint32_t        crc, packed, bytes, at, mode;   /* mode: Unix, 0 when the archive has none */
++	uint16_t        flags, method, name_len;
++	const char      *name;                  /* not terminated */
++};
++
++static inline uint32_t ipazip_le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
++static inline uint32_t ipazip_le32(const uint8_t *p) { return ipazip_le16(p) | ipazip_le16(p + 2) << 16; }
++
++static int __attribute__((format(printf, 2, 3)))
++ipazip_fail(struct ipazip *z, const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	vsnprintf(z->error, sizeof(z->error), format, ap);
++	va_end(ap);
++	return -1;
++}
++
++static inline int
++ipazip_pread(struct ipazip *z, uint64_t at, void *to, size_t len)
++{
++	if (at > z->size || len > z->size - at) {
++		return ipazip_fail(z, "the archive is cut short");
++	}
++	for (size_t got = 0; got < len;) {
++		ssize_t n = pread(z->fd, (uint8_t *)to + got, len - got, (off_t)(at + got));
++
++		if (n <= 0) {
++			return ipazip_fail(z, "reading the archive: %s", n < 0 ? strerror(errno) : "it got shorter");
++		}
++		got += (size_t)n;
++	}
++	return 0;
++}
++
++/* the entry at *at of the directory, and *at past it; false: there is none whole */
++static inline bool
++ipazip_next(const struct ipazip *z, uint32_t *at, struct ipazip_entry *e)
++{
++	const uint8_t *p = z->dir + *at;
++	uint32_t room = z->dir_len - *at, len;
++
++	if (room < 46 || ipazip_le32(p) != 0x02014b50u) {
++		return false;
++	}
++	len = 46 + ipazip_le16(p + 28) + ipazip_le16(p + 30) + ipazip_le16(p + 32);
++	if (len > room) {
++		return false;
++	}
++	e->flags = (uint16_t)ipazip_le16(p + 8);
++	e->method = (uint16_t)ipazip_le16(p + 10);
++	e->crc = ipazip_le32(p + 16);
++	e->packed = ipazip_le32(p + 20);
++	e->bytes = ipazip_le32(p + 24);
++	e->name_len = (uint16_t)ipazip_le16(p + 28);
++	e->mode = p[5] == 3 || p[5] == 19 ? ipazip_le32(p + 38) >> 16 : 0;      /* made on Unix, or on a Mac */
++	e->at = ipazip_le32(p + 42);
++	e->name = (const char *)p + 46;
++	*at += len;
++	return true;
++}
++
++static inline void
++ipazip_close(struct ipazip *z)
++{
++	free(z->dir);
++	z->dir = NULL;
++}
++
++/* 0, and z->app; -1 and z->error, with nothing to close */
++static inline int
++ipazip_open(struct ipazip *z, int fd)
++{
++	struct stat st;
++	uint8_t *tail, end[22];
++	uint32_t tail_len, at = 0;
++	int64_t i;
++
++	memset(z, 0, sizeof(*z));
++	z->fd = fd;
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 22) {
++		return ipazip_fail(z, "not a ZIP archive");
++	}
++	z->size = (uint64_t)st.st_size;
++	tail_len = z->size < 65557 ? (uint32_t)z->size : 65557;
++	if ((tail = malloc(tail_len)) == NULL) {
++		return ipazip_fail(z, "no memory");
++	}
++	if (ipazip_pread(z, z->size - tail_len, tail, tail_len) != 0) {
++		free(tail);
++		return -1;
++	}
++	/* the end record lies before a comment that fills the rest of the file exactly */
++	for (i = (int64_t)tail_len - 22; i >= 0; i--) {
++		if (ipazip_le32(tail + i) == 0x06054b50u && ipazip_le16(tail + i + 20) == tail_len - (uint32_t)i - 22) {
++			break;
++		}
++	}
++	if (i >= 0) {
++		memcpy(end, tail + i, sizeof(end));
++	}
++	free(tail);
++	if (i < 0) {
++		return ipazip_fail(z, "not a whole ZIP archive");
++	}
++	z->entries = ipazip_le16(end + 10);
++	z->dir_len = ipazip_le32(end + 12);
++	if (ipazip_le16(end + 4) != 0 || ipazip_le16(end + 6) != 0 || ipazip_le16(end + 8) != z->entries || z->entries == 0xffff ||
++	    z->dir_len > 64u << 20) {
++		return ipazip_fail(z, "a ZIP archive of a kind not supported (split, or ZIP64)");
++	}
++	if ((z->dir = malloc(z->dir_len + 1u)) == NULL) {
++		return ipazip_fail(z, "no memory");
++	}
++	if (ipazip_pread(z, ipazip_le32(end + 16), z->dir, z->dir_len) != 0) {
++		ipazip_close(z);
++		return -1;
++	}
++	for (uint32_t n = 0; n < z->entries; n++) {
++		struct ipazip_entry e;
++		const char *slash;
++		size_t len;
++
++		if (!ipazip_next(z, &at, &e)) {
++			ipazip_close(z);
++			return ipazip_fail(z, "the archive's directory is broken");
++		}
++		if (e.name_len < 9 || memcmp(e.name, "Payload/", 8) != 0 || (slash = memchr(e.name + 8, '/', e.name_len - 8u)) == NULL) {
++			continue;
++		}
++		len = (size_t)(slash - (e.name + 8));
++		if (len < 5 || len > 255 || memcmp(slash - 4, ".app", 4) != 0) {
++			continue;
++		}
++		if (e.name[8] == '.' || memchr(e.name + 8, 0, len) != NULL ||
++		    (z->app[0] != 0 && (strlen(z->app) != len || memcmp(z->app, e.name + 8, len) != 0))) {
++			ipazip_close(z);
++			return ipazip_fail(z, "more than one application in it");
++		}
++		memcpy(z->app, e.name + 8, len);
++	}
++	if (z->app[0] == 0) {
++		ipazip_close(z);
++		return ipazip_fail(z, "not an iOS application: no Payload/*.app");
++	}
++	return 0;
++}
++
++/* the entry's path below the bundle, terminated, a directory's slash cut off; 0 it is not in the bundle, -1 a bad path */
++static inline int
++ipazip_path(struct ipazip *z, const struct ipazip_entry *e, char path[1024], bool *directory)
++{
++	size_t skip = 8 + strlen(z->app) + 1, len;
++
++	if (e->name_len < skip || memcmp(e->name, "Payload/", 8) != 0 || memcmp(e->name + 8, z->app, skip - 9) != 0 || e->name[skip - 1] != '/') {
++		return 0;
++	}
++	len = e->name_len - skip;
++	*directory = len == 0 || e->name[e->name_len - 1] == '/' || (e->mode & S_IFMT) == S_IFDIR;
++	if (len != 0 && e->name[e->name_len - 1] == '/') {
++		len--;
++	}
++	if (len > 900 || memchr(e->name + skip, 0, len) != NULL) {
++		return ipazip_fail(z, "a path in it is too long or broken");
++	}
++	memcpy(path, e->name + skip, len);
++	path[len] = 0;
++	int depth = 0;
++
++	for (const char *p = path; len != 0;) {
++		size_t n = strcspn(p, "/");
++
++		if (++depth > IPAZIP_DEPTH) {
++			return ipazip_fail(z, "a path in it is too deep");
++		}
++
++		if (n == 0 || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
++			return ipazip_fail(z, "a path in it leads out: %.100s", path);
++		}
++		if (p[n] == 0) {
++			break;
++		}
++		p += n + 1;
++	}
++	return 1;
++}
++
++/* the directory of path under root, made where it is missing; *last: the last component. A link on the way fails it */
++static inline int
++ipazip_walk(struct ipazip *z, int root, char *path, char **last)
++{
++	int fd = dup(root);
++
++	for (char *slash; fd >= 0 && (slash = strchr(path, '/')) != NULL; path = slash + 1) {
++		int next;
++
++		*slash = 0;
++		if (mkdirat(fd, path, 0755) != 0 && errno != EEXIST) {
++			next = -1;
++		} else {
++			next = openat(fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++		}
++		close(fd);
++		fd = next;
++	}
++	if (fd < 0) {
++		(void)ipazip_fail(z, "a directory: %s: %s", path, strerror(errno));
++	}
++	*last = path;
++	return fd;
++}
++
++/* the entry's bytes, unpacked and checked, to the file out (or, out < 0, to mem of e->bytes) */
++static inline int
++ipazip_data(struct ipazip *z, const struct ipazip_entry *e, int out, uint8_t *mem)
++{
++	uint8_t local[30], *in = NULL, *to = NULL;
++	uint64_t at;
++	uint32_t left = e->packed, made = 0;
++	uLong crc = crc32(0, NULL, 0);
++	z_stream s;
++	bool stream = false, ended = false;
++	int result = -1;
++
++	memset(&s, 0, sizeof(s));
++	if ((e->flags & 1) != 0 || (e->method != 0 && e->method != 8) || (e->method == 0 && e->packed != e->bytes)) {
++		return ipazip_fail(z, "an entry is encrypted or packed in a way not supported");
++	}
++	if (ipazip_pread(z, e->at, local, sizeof(local)) != 0) {
++		return -1;
++	}
++	at = (uint64_t)e->at + 30 + ipazip_le16(local + 26) + ipazip_le16(local + 28);   /* the local header's own lengths */
++	if (ipazip_le32(local) != 0x04034b50u || at > z->size || left > z->size - at) {
++		return ipazip_fail(z, "an entry lies outside the archive");
++	}
++	in = malloc(IPAZIP_BUF);
++	to = malloc(IPAZIP_BUF);
++	if (in == NULL || to == NULL || (e->method == 8 && inflateInit2(&s, -MAX_WBITS) != Z_OK)) {
++		(void)ipazip_fail(z, "no memory");
++		goto out;
++	}
++	stream = e->method == 8;
++	while (!ended) {
++		uint32_t got;
++		const uint8_t *from = to;
++
++		if (s.avail_in == 0 && left != 0) {
++			uint32_t n = left < IPAZIP_BUF ? left : IPAZIP_BUF;
++
++			if (ipazip_pread(z, at, in, n) != 0) {
++				goto out;
++			}
++			at += n;
++			left -= n;
++			s.next_in = in;
++			s.avail_in = n;
++		}
++		if (stream) {
++			int r;
++
++			s.next_out = to;
++			s.avail_out = IPAZIP_BUF;
++			r = inflate(&s, Z_NO_FLUSH);
++			got = IPAZIP_BUF - s.avail_out;
++			ended = r == Z_STREAM_END;
++			if (!ended && (r != Z_OK || (got == 0 && s.avail_in == 0 && left == 0))) {
++				(void)ipazip_fail(z, "an entry's packed data is broken");
++				goto out;
++			}
++		} else {
++			from = in;
++			got = s.avail_in;
++			s.avail_in = 0;
++			ended = left == 0;
++		}
++		if (got > e->bytes - made) {
++			(void)ipazip_fail(z, "an entry is larger than it says");
++			goto out;
++		}
++		crc = crc32(crc, from, got);
++		if (out < 0) {
++			memcpy(mem + made, from, got);
++		}
++		for (uint32_t put = 0; out >= 0 && put < got;) {
++			ssize_t n = write(out, from + put, got - put);
++
++			if (n <= 0) {
++				(void)ipazip_fail(z, "writing: %s", strerror(errno));
++				goto out;
++			}
++			put += (uint32_t)n;
++		}
++		made += got;
++	}
++	if (made != e->bytes || (uint32_t)crc != e->crc) {
++		(void)ipazip_fail(z, "an entry is damaged (its checksum differs)");
++		goto out;
++	}
++	result = 0;
++out:
++	if (stream) {
++		inflateEnd(&s);
++	}
++	free(in);
++	free(to);
++	return result;
++}
++
++/*
++ * Does the target of a link at path stay in the bundle, whatever it goes through on the way? Its ".." may only come first: there
++ * they climb the directories the link itself lies in, which are real ones. Behind a name, ".." would leave from wherever that
++ * name leads when it is a link too ("d/up/..", with d/up -> "..", is outside), so that is refused.
++ */
++static inline bool
++ipazip_link_ok(const char *path, const char *target)
++{
++	int depth = 0;
++	bool named = false;
++
++	if (target[0] == '/' || target[0] == 0) {
++		return false;
++	}
++	for (const char *p = path; (p = strchr(p, '/')) != NULL; p++) {
++		depth++;
++	}
++	for (const char *p = target;;) {
++		size_t n = strcspn(p, "/");
++
++		if (n == 2 && p[0] == '.' && p[1] == '.') {
++			if (named || --depth < 0) {
++				return false;
++			}
++		} else if (n != 0 && !(n == 1 && p[0] == '.')) {
++			named = true;
++		}
++		if (p[n] == 0) {
++			return true;
++		}
++		p += n + 1;
++	}
++}
++
++/* the bundle into NAME.app in the open directory top. What was unpacked before a failure stays: the caller removes it */
++static inline int
++ipazip_unpack(struct ipazip *z, int top)
++{
++	int root = -1, result = -1;
++
++	if ((mkdirat(top, z->app, 0755) != 0) || (root = openat(top, z->app, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
++		(void)ipazip_fail(z, "%s: %s", z->app, strerror(errno));
++		goto out;
++	}
++	for (int links = 0; links < 2; links++) {               /* the links after everything else */
++		uint32_t at = 0;
++
++		for (uint32_t n = 0; n < z->entries; n++) {
++			struct ipazip_entry e;
++			char path[1024], shown[1024], *last;
++			bool directory, link;
++			int r, dir, fd;
++
++			if (!ipazip_next(z, &at, &e) || (r = ipazip_path(z, &e, path, &directory)) < 0) {
++				goto out;
++			}
++			link = (e.mode & S_IFMT) == S_IFLNK;
++			if (r == 0 || path[0] == 0 || link != (links == 1)) {
++				continue;
++			}
++			if ((e.mode & S_IFMT) != 0 && !link && !directory && !S_ISREG(e.mode)) {
++				(void)ipazip_fail(z, "an entry that is no file");
++				goto out;
++			}
++			memcpy(shown, path, sizeof(shown));
++			if ((dir = ipazip_walk(z, root, path, &last)) < 0) {
++				goto out;
++			}
++			r = 0;
++			if (link) {
++				char target[1024] = "";
++
++				if (e.bytes == 0 || e.bytes >= sizeof(target)) {
++					r = ipazip_fail(z, "a link's target is too long");
++				} else if ((r = ipazip_data(z, &e, -1, (uint8_t *)target)) == 0) {
++					if (strlen(target) != e.bytes || !ipazip_link_ok(shown, target)) {
++						r = ipazip_fail(z, "a link leads out: %.100s", shown);
++					} else if (symlinkat(target, dir, last) != 0) {
++						r = ipazip_fail(z, "%.100s: %s", shown, strerror(errno));
++					}
++				}
++			} else if (directory) {
++				if (mkdirat(dir, last, 0755) != 0 && errno != EEXIST) {
++					r = ipazip_fail(z, "%.100s: %s", shown, strerror(errno));
++				}
++			} else if ((fd = openat(dir, last, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644)) < 0) {
++				r = ipazip_fail(z, "%.100s: %s", shown, strerror(errno));
++			} else {
++				r = ipazip_data(z, &e, fd, NULL);
++				/* (no modes in it, from Windows: which files are programs is not known, so all may be) */
++				if (r == 0 && fchmod(fd, e.mode == 0 ? 0755 : (e.mode & 0755) | 0644) != 0) {
++					r = ipazip_fail(z, "%.100s: %s", shown, strerror(errno));
++				}
++				if (close(fd) != 0 && r == 0) {
++					r = ipazip_fail(z, "%.100s: %s", shown, strerror(errno));
++				}
++			}
++			close(dir);
++			if (r != 0) {
++				goto out;
++			}
++		}
++	}
++	result = 0;
++out:
++	if (root >= 0) {
++		close(root);
++	}
++	return result;
++}
++
++/* bytes the bundle takes unpacked */
++static inline uint64_t
++ipazip_total(const struct ipazip *z)
++{
++	struct ipazip_entry e;
++	uint64_t total = 0;
++	uint32_t at = 0;
++
++	for (uint32_t n = 0; n < z->entries && ipazip_next(z, &at, &e); n++) {
++		total += e.bytes;
++	}
++	return total;
++}
++
++#endif /* _IPAZIP_H_ */
+diff --git a/tools/ios27/s9plus/usbdrop/tree_at.h b/tools/ios27/s9plus/usbdrop/tree_at.h
+new file mode 100644
+index 00000000..7837a627
+--- /dev/null
++++ b/tools/ios27/s9plus/usbdrop/tree_at.h
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * tree_at.h: rm -rf of one name in a directory that is held open, for usbdropd (as root) and sideload_uninstall.h (in
++ * SpringBoard). Every step is taken from an open directory and no link is followed, so somebody who swaps a directory for a
++ * link meanwhile cannot lead it out of the tree. tools/usbdrop_test.py checks it (tools/usbdrop_share_test.c's "remove").
++ */
++#ifndef _TREE_AT_H_
++#define _TREE_AT_H_
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#define TREE_DEPTH      100     /* a directory stays open for each level */
++
++static inline int
++tree_remove_level(int dir, const char *name, uint64_t inode, int depth)
++{
++	struct stat st;
++	struct dirent *de;
++	DIR *d;
++	int fd, removed, failed;
++
++	if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
++		return errno == ENOENT ? 0 : -1;
++	}
++	if (inode != 0 && st.st_ino != inode) {
++		errno = ESTALE;
++		return -1;
++	}
++	if (!S_ISDIR(st.st_mode)) {
++		return unlinkat(dir, name, 0);
++	}
++	if (depth >= TREE_DEPTH) {
++		errno = ELOOP;
++		return -1;
++	}
++	if ((fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
++		return -1;
++	}
++	if ((inode != 0 && (fstat(fd, &st) != 0 || st.st_ino != inode)) || (d = fdopendir(fd)) == NULL) {
++		close(fd);
++		errno = ESTALE;
++		return -1;
++	}
++	do {                    /* again while something went: a listing may leave out entries when others are deleted under it */
++		removed = failed = 0;
++		rewinddir(d);
++		while ((de = readdir(d)) != NULL) {
++			if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
++				continue;
++			}
++			if (tree_remove_level(fd, de->d_name, 0, depth + 1) == 0) {
++				removed++;
++			} else {
++				failed = errno;
++			}
++		}
++	} while (removed != 0);
++	closedir(d);
++	if (failed != 0) {
++		errno = failed;
++		return -1;
++	}
++	return unlinkat(dir, name, AT_REMOVEDIR);
++}
++
++/* name in dir and all below it; inode: only if it still is that one, 0: whatever it is. 0: gone, or there was none; -1: errno */
++static inline int
++tree_remove_at(int dir, const char *name, uint64_t inode)
++{
++	return tree_remove_level(dir, name, inode, 0);
++}
++
++#endif /* _TREE_AT_H_ */
+diff --git a/tools/ios27/s9plus/usbdrop/usbdrop_build.h b/tools/ios27/s9plus/usbdrop/usbdrop_build.h
+new file mode 100644
+index 00000000..a578fc08
+--- /dev/null
++++ b/tools/ios27/s9plus/usbdrop/usbdrop_build.h
+@@ -0,0 +1,353 @@
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * usbdrop_build.h: the folder onto the volume, share_build(): the half of usbdrop_share.h (which includes it, behind what both
++ * halves use) that writes FAT32. The volume has just been formatted (usbmsc_fat32_format()) and no computer sees it yet.
++ */
++#ifndef _USBDROP_BUILD_H_
++#define _USBDROP_BUILD_H_
++
++/* UTF-8 to a FAT long name, what FAT does not take made an underscore; its length in units, 0: not to be had */
++static inline size_t
++share_utf16(const char *name, uint16_t out[256])
++{
++	const uint8_t *p = (const uint8_t *)name;
++	size_t n = 0;
++
++	while (*p != 0) {
++		uint32_t c = *p++;
++		int more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
++
++		if (c >= 0x80) {
++			c = more == 3 ? c & 7 : more == 2 ? c & 15 : more == 1 ? c & 31 : 0xfffd;
++			for (; more > 0 && (*p & 0xc0) == 0x80; more--) {
++				c = c << 6 | (*p++ & 0x3f);
++			}
++			if (more > 0 || c > 0x10ffff || (c >= 0xd800 && c < 0xe000)) {
++				c = 0xfffd;
++			}
++		} else if (c < 0x20 || strchr("\"*:<>?\\|/", (int)c) != NULL) {
++			c = '_';
++		}
++		if (n + 2 > 255) {
++			return 0;
++		}
++		if (c >= 0x10000) {
++			out[n++] = (uint16_t)(0xd800 + ((c - 0x10000) >> 10));
++			out[n++] = (uint16_t)(0xdc00 + ((c - 0x10000) & 0x3ff));
++		} else {
++			out[n++] = (uint16_t)c;
++		}
++	}
++	while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '.')) {
++		out[--n] = '_';                 /* Windows cannot open a name that ends so */
++		break;
++	}
++	return n;
++}
++
++static inline void
++share_put16(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static inline void
++share_put32(uint8_t *p, uint32_t v)
++{
++	share_put16(p, v);
++	share_put16(p + 2, v >> 16);
++}
++
++/* n clusters in a row, chained; 0: there are not so many */
++static inline uint32_t
++share_alloc(struct share *s, uint32_t n)
++{
++	uint32_t first = s->next;
++
++	if (n == 0 || n > s->v.cluster_count + 2 - s->next) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		s->fat[first + i] = i + 1 < n ? first + i + 1 : 0x0fffffffu;
++	}
++	s->next += n;
++	return first;
++}
++
++static inline uint64_t
++share_at(const struct share *s, uint32_t cluster)
++{
++	return s->v.data_at + (uint64_t)(cluster - 2) * s->v.cluster_bytes;
++}
++
++struct share_dir {
++	uint8_t         *e;
++	size_t          len, cap;
++};
++
++static inline uint8_t *
++share_room(struct share_dir *d, size_t entries)
++{
++	if (d->len + entries * 32 > d->cap) {
++		size_t cap = (d->len + entries * 32) * 2 + 4096;
++		uint8_t *p = realloc(d->e, cap);
++
++		if (p == NULL) {
++			return NULL;
++		}
++		memset(p + d->len, 0, cap - d->len);
++		d->e = p;
++		d->cap = cap;
++	}
++	d->len += entries * 32;
++	return d->e + d->len - entries * 32;
++}
++
++static inline void
++share_entry(uint8_t *e, const char name[11], uint8_t attr, uint32_t cluster, uint32_t size, time_t when)
++{
++	struct tm t;
++
++	memcpy(e, name, 11);
++	e[11] = attr;
++	if (localtime_r(&when, &t) != NULL && t.tm_year >= 80 && t.tm_year < 208) {
++		uint32_t clock = (uint32_t)(t.tm_hour << 11 | t.tm_min << 5 | t.tm_sec / 2);
++		uint32_t date = (uint32_t)((t.tm_year - 80) << 9 | (t.tm_mon + 1) << 5 | t.tm_mday);
++
++		share_put16(e + 14, clock);
++		share_put16(e + 16, date);
++		share_put16(e + 18, date);
++		share_put16(e + 22, clock);
++		share_put16(e + 24, date);
++	}
++	share_put16(e + 20, cluster >> 16);
++	share_put16(e + 26, cluster);
++	share_put32(e + 28, size);
++}
++
++/* a long name's entries and the short one behind them; the short name is a number, unique on the volume */
++static inline int
++share_named(struct share *s, struct share_dir *d, const uint16_t *name, size_t units, uint8_t attr, uint32_t cluster, uint32_t size, time_t when)
++{
++	static const uint8_t at[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++	size_t pieces = (units + 12) / 13;
++	uint8_t *e = share_room(d, pieces + 1), sum;
++	char brief[16];
++
++	if (e == NULL) {
++		return -1;
++	}
++	snprintf(brief, sizeof(brief), "HK%06X   ", (unsigned)(++s->serial & 0xffffff));
++	sum = fatdrop_sum((const uint8_t *)brief);
++	for (size_t k = pieces; k > 0; k--, e += 32) {
++		e[0] = (uint8_t)(k | (k == pieces ? 0x40 : 0));
++		e[11] = 0x0f;
++		e[13] = sum;
++		for (size_t i = 0; i < 13; i++) {
++			size_t u = (k - 1) * 13 + i;
++
++			share_put16(e + at[i], u < units ? name[u] : u == units ? 0 : 0xffff);
++		}
++	}
++	share_entry(e, brief, attr, cluster, size, when);
++	return 0;
++}
++
++/* a file's bytes into clusters of its own; what was read, and its hash */
++static inline int
++share_put_file(struct share *s, int in, const char *name, uint64_t size, uint32_t *cluster, uint32_t *got, uint64_t *hash)
++{
++	uint32_t n = (uint32_t)((size + s->v.cluster_bytes - 1) / s->v.cluster_bytes);
++	int fd = openat(in, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++	struct stat st;
++	uint64_t done = 0;
++
++	*cluster = 0;
++	*got = 0;
++	*hash = SHARE_HASH0;
++	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (n != 0 && (*cluster = share_alloc(s, n)) == 0)) {
++		if (fd >= 0) {
++			close(fd);
++		}
++		return -1;
++	}
++	while (done < size) {
++		size_t want = size - done < SHARE_BUF ? (size_t)(size - done) : SHARE_BUF, have = 0;
++		ssize_t r = 0;
++
++		/* whole buffers, so that the hash is cut the same way on both sides */
++		while (have < want && (r = read(fd, s->buf + have, want - have)) > 0) {
++			have += (size_t)r;
++		}
++		if (have != want || s->write(s->ctx, share_at(s, *cluster) + done, s->buf, have) != 0) {
++			close(fd);
++			s->next = *cluster;     /* nothing else was given out since: no chain without a file */
++			return -1;              /* it changed under our hands, or cannot be read */
++		}
++		*hash = share_hash(*hash, s->buf, have);
++		done += have;
++	}
++	close(fd);
++	*got = (uint32_t)size;
++	return 0;
++}
++
++static inline int
++share_put_dir(struct share *s, int in, const char *name_in, const char *path, const char *host, uint32_t cluster, uint32_t parent, int depth)
++{
++	char sub_path[PATH_MAX], sub_host[PATH_MAX];
++	struct share_dir d = { 0 };
++	struct dirent *de;
++	DIR *dir;
++	int fd = openat(in, name_in, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), result = -1;
++	uint8_t *e;
++
++	if (fd < 0 || (dir = fdopendir(fd)) == NULL) {
++		if (fd >= 0) {
++			close(fd);
++		}
++		return -1;
++	}
++	if (depth == 0) {
++		if ((e = share_room(&d, 1)) == NULL) {
++			goto out;
++		}
++		memcpy(e, "HAKIOS     \x08", 12);
++	} else {
++		if ((e = share_room(&d, 2)) == NULL) {
++			goto out;
++		}
++		share_entry(e, ".          ", 0x10, cluster, 0, time(NULL));
++		share_entry(e + 32, "..         ", 0x10, parent, 0, time(NULL));     /* 0 when that is the root */
++	}
++	while ((de = readdir(dir)) != NULL) {
++		uint16_t units[256];
++		char name[800];
++		struct stat st;
++		struct share_item *it;
++		char *nfc;
++		size_t n;
++
++		if (de->d_name[0] == '.' || !share_join(sub_host, sizeof(sub_host), host, de->d_name) ||
++		    fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
++		    (!S_ISREG(st.st_mode) && !(S_ISDIR(st.st_mode) && depth + 1 < SHARE_DEPTH))) {
++			continue;
++		}
++		nfc = s->name_nfc != NULL ? s->name_nfc(de->d_name) : NULL;
++		n = share_utf16(nfc != NULL ? nfc : de->d_name, units);
++		free(nfc);
++		if (n == 0) {
++			s->skipped++;
++			continue;
++		}
++		fatdrop_utf8(units, n, name, sizeof(name));
++		if (!share_join(sub_path, sizeof(sub_path), path, name) || share_taken(s, sub_path, false)) {
++			s->skipped++;
++			continue;
++		}
++		if (S_ISDIR(st.st_mode)) {
++			uint32_t c = share_alloc(s, 1);
++
++			if (c == 0) {
++				s->skipped++;
++				continue;
++			}
++			if (share_add(s, sub_path, sub_host, true) == NULL ||
++			    share_named(s, &d, units, n, 0x10, c, 0, st.st_mtime) != 0 ||
++			    share_put_dir(s, fd, de->d_name, sub_path, sub_host, c, depth == 0 ? 0 : cluster, depth + 1) != 0) {
++				goto out;
++			}
++		} else {
++			uint32_t c, got;
++			uint64_t hash;
++
++			if ((uint64_t)st.st_size > s->budget || st.st_size > 0xffffffffll ||
++			    share_put_file(s, fd, de->d_name, (uint64_t)st.st_size, &c, &got, &hash) != 0) {
++				s->skipped++;
++				continue;
++			}
++			s->budget -= (uint64_t)st.st_size;
++			if ((it = share_add(s, sub_path, sub_host, false)) == NULL ||
++			    share_named(s, &d, units, n, 0x20, c, got, st.st_mtime) != 0) {
++				goto out;
++			}
++			it->hash = hash;
++			it->size = got;
++		}
++	}
++	/* the directory's own clusters: the first is given, more are chained to it */
++	for (size_t at = 0;; ) {
++		uint8_t *whole = calloc(1, s->v.cluster_bytes);
++		size_t n = d.len - at < s->v.cluster_bytes ? d.len - at : s->v.cluster_bytes;
++		uint32_t next;
++
++		if (whole == NULL) {
++			goto out;
++		}
++		memcpy(whole, d.e + at, n);
++		next = s->write(s->ctx, share_at(s, cluster), whole, s->v.cluster_bytes);
++		free(whole);
++		if (next != 0) {
++			goto out;
++		}
++		at += n;
++		if (at >= d.len) {
++			break;
++		}
++		if ((next = share_alloc(s, 1)) == 0) {
++			goto out;
++		}
++		s->fat[cluster] = next;
++		cluster = next;
++	}
++	result = 0;
++out:
++	closedir(dir);
++	free(d.e);
++	return result;
++}
++
++/* the folder onto the volume, which has just been formatted and is nobody else's; -1: it could not, format it again */
++static inline int
++share_build(struct share *s)
++{
++	uint8_t info[512];
++	uint64_t fat_bytes;
++	int result = -1;
++
++	share_forget(s);
++	s->skipped = 0;
++	s->next = 3;
++	if (fatdrop_open(&s->v, s->read, s->ctx, s->volume_bytes) != 0 || s->v.root_cluster != 2) {
++		return -1;
++	}
++	fat_bytes = ((uint64_t)s->v.cluster_count + 2) * 4;
++	if (share_open_root(s) != 0) {
++		return -1;
++	}
++	if ((s->fat = calloc(1, (size_t)fat_bytes)) == NULL) {
++		close(s->root);
++		return -1;
++	}
++	s->fat[0] = 0x0ffffff8u;
++	s->fat[1] = s->fat[2] = 0x0fffffffu;
++	if (share_put_dir(s, s->root, ".", "", "", 2, 0, 0) == 0 && s->read(s->ctx, 512, info, sizeof(info)) == 0) {
++		/* both FATs lie between the reserved sectors and the data */
++		uint64_t each = (s->v.data_at - s->v.fat_at) / 2, used = (uint64_t)s->next * 4;
++
++		share_put32(info + 488, s->v.cluster_count + 2 - s->next);
++		share_put32(info + 492, s->next < s->v.cluster_count + 2 ? s->next : 0xffffffffu);
++		if (s->write(s->ctx, s->v.fat_at, s->fat, (size_t)used) == 0 &&      /* (little endian, as this machine is) */
++		    s->write(s->ctx, s->v.fat_at + each, s->fat, (size_t)used) == 0 &&
++		    s->write(s->ctx, 512, info, sizeof(info)) == 0) {
++			result = 0;
++		}
++	}
++	free(s->fat);
++	s->fat = NULL;
++	close(s->root);
++	return result;
++}
++
++#endif /* _USBDROP_BUILD_H_ */
+diff --git a/tools/ios27/s9plus/usbdrop/usbdrop_install.h b/tools/ios27/s9plus/usbdrop/usbdrop_install.h
+new file mode 100644
+index 00000000..551db1ed
+--- /dev/null
++++ b/tools/ios27/s9plus/usbdrop/usbdrop_install.h
+@@ -0,0 +1,283 @@
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * usbdrop_install.h: an .ipa into /var/jb/Applications, for usbdropd.c, whose say() and T() it uses.
++ *
++ * Installing (iOS 27): the archive is unpacked into a directory of root's own only to be looked at (is there an arm64 program in it,
++ * is it still under Apple's DRM, is it made for a later iOS), then the .ipa itself goes to iOS's installer through
++ * /usr/libexec/unixnu-appinst, so that Remove App works on it as on any other.
++ */
++#ifndef _USBDROP_INSTALL_H_
++#define _USBDROP_INSTALL_H_
++
++#include <CoreFoundation/CoreFoundation.h>
++#include <dirent.h>
++#include <mach-o/fat.h>
++#include <mach-o/loader.h>
++#include <spawn.h>
++#include <sys/mount.h>
++#include <sys/sysctl.h>
++#include <sys/wait.h>
++#include "ipazip.h"
++#include "tree_at.h"
++#include "usbdrop_share.h"
++
++#define APPS            "/private/var/root"     /* where it is unpacked to be looked at */
++#define APPINST         "/usr/libexec/unixnu-appinst"
++#define MOBILE          501
++
++/* ---- property lists ---- */
++
++/* path from the open directory in (AT_FDCWD: a whole path) */
++static CFDictionaryRef
++plist_read(int in, const char *path)
++{
++	struct stat st;
++	CFPropertyListRef p = NULL;
++	uint8_t *raw;
++	int fd = openat(in, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++
++	if (fd < 0) {
++		return NULL;
++	}
++	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < 4 << 20 && (raw = malloc((size_t)st.st_size)) != NULL) {
++		if (read(fd, raw, (size_t)st.st_size) == st.st_size) {
++			CFDataRef d = CFDataCreate(NULL, raw, st.st_size);
++
++			p = CFPropertyListCreateWithData(NULL, d, kCFPropertyListImmutable, NULL, NULL);
++			CFRelease(d);
++		}
++		free(raw);
++	}
++	close(fd);
++	if (p != NULL && CFGetTypeID(p) != CFDictionaryGetTypeID()) {
++		CFRelease(p);
++		p = NULL;
++	}
++	return p;
++}
++
++static bool
++plist_string(CFDictionaryRef d, CFStringRef key, char *out, size_t cap)
++{
++	CFTypeRef v = d != NULL ? CFDictionaryGetValue(d, key) : NULL;
++
++	out[0] = 0;
++	return v != NULL && CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetCString(v, out, (CFIndex)cap, kCFStringEncodingUTF8) &&
++	    out[0] != 0;
++}
++
++/* ---- installing ---- */
++
++static int
++appinst(const char *ipa, char *why, size_t cap)
++{
++	char *const argv[] = { (char *)"unixnu-appinst", (char *)ipa, NULL };
++	char *const envp[] = { (char *)"PATH=/usr/bin:/bin:/usr/sbin:/sbin", (char *)"HOME=/var/mobile", NULL };
++	posix_spawn_file_actions_t fa;
++	char line[600], *at;
++	int p[2], status = -1, r;
++	pid_t pid;
++	FILE *f;
++
++	if (pipe(p) != 0) {
++		return -1;
++	}
++	posix_spawn_file_actions_init(&fa);
++	posix_spawn_file_actions_adddup2(&fa, p[1], 1);
++	posix_spawn_file_actions_adddup2(&fa, p[1], 2);
++	posix_spawn_file_actions_addclose(&fa, p[0]);
++	r = posix_spawn(&pid, APPINST, &fa, NULL, argv, envp);
++	posix_spawn_file_actions_destroy(&fa);
++	close(p[1]);
++	if (r != 0) {
++		close(p[0]);
++		snprintf(why, cap, "%s", strerror(r));
++		return -1;
++	}
++	f = fdopen(p[0], "r");
++	while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
++		say("installer: %s", line);
++		if ((at = strstr(line, "NSLocalizedDescription=")) != NULL) {
++			at[strcspn(at, ",}\n")] = 0;
++			snprintf(why, cap, "%s", at + 23);
++		}
++	}
++	if (f != NULL) {
++		fclose(f);
++	}
++	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
++	}
++	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
++}
++
++/* 1: the program's code is encrypted (from the App Store, as Apple gives it out): it cannot run here. 0: not; -1: no arm64 program */
++static int
++encrypted(int fd)
++{
++	uint8_t head[4096] = { 0 };
++	struct mach_header_64 *mh = (struct mach_header_64 *)(void *)head;
++	int result = -1;
++	off_t at = 0;
++
++	if (pread(fd, head, sizeof(head), 0) >= (ssize_t)sizeof(struct fat_header) && OSSwapBigToHostInt32(*(uint32_t *)(void *)head) == FAT_MAGIC) {
++		uint32_t n = OSSwapBigToHostInt32(((struct fat_header *)(void *)head)->nfat_arch);
++		struct fat_arch *fa = (struct fat_arch *)(void *)(head + sizeof(struct fat_header));
++
++		at = -1;
++		for (uint32_t i = 0; i < n && i < 32; i++) {
++			if ((cpu_type_t)OSSwapBigToHostInt32((uint32_t)fa[i].cputype) == CPU_TYPE_ARM64) {
++				at = OSSwapBigToHostInt32(fa[i].offset);
++				break;
++			}
++		}
++	}
++	if (at >= 0 && pread(fd, head, sizeof(*mh), at) == (ssize_t)sizeof(*mh) && mh->magic == MH_MAGIC_64 && mh->cputype == CPU_TYPE_ARM64 &&
++	    mh->sizeofcmds < 1 << 20) {
++		uint32_t len = mh->sizeofcmds, n = mh->ncmds;
++		uint8_t *cmds = malloc(len + 1u);
++
++		if (cmds != NULL && pread(fd, cmds, len, at + (off_t)sizeof(*mh)) == (ssize_t)len) {
++			result = 0;
++			for (uint32_t off = 0; n > 0 && off + 8 <= len; n--) {
++				struct load_command *lc = (struct load_command *)(void *)(cmds + off);
++
++				if (lc->cmdsize < 8 || lc->cmdsize > len - off) {
++					break;
++				}
++				if (lc->cmd == LC_ENCRYPTION_INFO_64 && lc->cmdsize >= sizeof(struct encryption_info_command_64) &&
++				    ((struct encryption_info_command_64 *)(void *)lc)->cryptid != 0) {
++					result = 1;
++				}
++				off += lc->cmdsize;
++			}
++		}
++		free(cmds);
++	}
++	return result;
++}
++
++static int
++version_compare(const char *a, const char *b)
++{
++	for (int i = 0; i < 3; i++) {
++		long x = strtol(a, (char **)&a, 10), y = strtol(b, (char **)&b, 10);
++
++		if (x != y) {
++			return x < y ? -1 : 1;
++		}
++		a += *a == '.';
++		b += *b == '.';
++	}
++	return 0;
++}
++
++/* the application's name into name; false: why, into why */
++static bool
++install(const char *ipa, char *name, size_t name_cap, char *why, size_t why_cap)
++{
++	static const char stage[] = ".usbdrop";
++	char id[256], exe[256], min[32], os[32] = "";
++	size_t os_len = sizeof(os) - 1;
++	CFDictionaryRef info = NULL;
++	struct ipazip z;
++	struct statfs fs;
++	struct stat st;
++	bool ok = false;
++	int fd = open(ipa, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), apps = -1, in = -1, bundle = -1, program = -1;
++
++	snprintf(why, why_cap, "%s", fd < 0 ? strerror(errno) : "");
++	if (fd < 0) {
++		return false;
++	}
++	if (ipazip_open(&z, fd) != 0) {
++		snprintf(why, why_cap, "%s", z.error);
++		close(fd);
++		return false;
++	}
++	if ((apps = open(APPS, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
++		snprintf(why, why_cap, "%s: %s", APPS, strerror(errno));
++		goto out;
++	}
++	(void)tree_remove_at(apps, stage, 0);
++	if (mkdirat(apps, stage, 0700) != 0 || (in = openat(apps, stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0 ||
++	    fstat(in, &st) != 0 || fstatfs(in, &fs) != 0) {
++		snprintf(why, why_cap, "%s: %s", APPS, strerror(errno));
++		goto out;
++	}
++	if (st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
++		snprintf(why, why_cap, "%s: %s", APPS, strerror(EPERM));        /* not the one just made: exchanged */
++		goto out;
++	}
++	if ((uint64_t)fs.f_bavail * fs.f_bsize < ipazip_total(&z) * 2 + (200ull << 20)) {
++		snprintf(why, why_cap, "%s", T("za mało wolnego miejsca w telefonie", "not enough free space on the phone"));
++		goto out;
++	}
++	if (ipazip_unpack(&z, in) != 0) {
++		snprintf(why, why_cap, "%s", z.error);
++		goto out;
++	}
++	if ((bundle = openat(in, z.app, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
++		snprintf(why, why_cap, "%s", strerror(errno));
++		goto out;
++	}
++	info = plist_read(bundle, "Info.plist");
++	if (!plist_string(info, CFSTR("CFBundleIdentifier"), id, sizeof(id)) || !plist_string(info, CFSTR("CFBundleExecutable"), exe, sizeof(exe)) ||
++	    strchr(id, '/') != NULL || id[0] == '.' || strchr(exe, '/') != NULL) {
++		snprintf(why, why_cap, "%s", T("brak poprawnego Info.plist", "no usable Info.plist"));
++		goto out;
++	}
++	if (!plist_string(info, CFSTR("CFBundleDisplayName"), name, name_cap) && !plist_string(info, CFSTR("CFBundleName"), name, name_cap)) {
++		snprintf(name, name_cap, "%s", id);
++	}
++	if (strncmp(id, "com.apple.", 10) == 0) {
++		snprintf(why, why_cap, "%s", T("to identyfikator aplikacji systemowej", "it has a system application's identifier"));
++		goto out;
++	}
++	(void)sysctlbyname("kern.osproductversion", os, &os_len, NULL, 0);
++	if (os[0] != 0 && plist_string(info, CFSTR("MinimumOSVersion"), min, sizeof(min)) && version_compare(min, os) > 0) {
++		snprintf(why, why_cap, T("wymaga iOS %s, a telefon ma %s", "it needs iOS %s, the phone has %s"), min, os);
++		goto out;
++	}
++	program = openat(bundle, exe, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++	switch (program >= 0 ? encrypted(program) : -1) {
++	case 1:
++		snprintf(why, why_cap, "%s", T("zaszyfrowanych aplikacji z App Store nie można zainstalować",
++		    "encrypted App Store apps can't be installed"));
++		goto out;
++	case 0:
++		break;
++	default:
++		snprintf(why, why_cap, "%s", T("nie zawiera programu dla arm64", "there is no arm64 program in it"));
++		goto out;
++	}
++	(void)tree_remove_at(apps, stage, 0);           /* looked at: the room is the installer's now */
++	if (appinst(ipa, why, why_cap) != 0) {
++		if (why[0] == 0) {
++			snprintf(why, why_cap, "%s", T("system odrzucił aplikację", "iOS did not take it"));
++		}
++	} else {
++		ok = true;
++	}
++out:
++	if (info != NULL) {
++		CFRelease(info);
++	}
++	ipazip_close(&z);
++	close(fd);
++	if (program >= 0) {
++		close(program);
++	}
++	if (bundle >= 0) {
++		close(bundle);
++	}
++	if (in >= 0) {
++		close(in);
++	}
++	if (apps >= 0) {
++		(void)tree_remove_at(apps, stage, 0);
++			close(apps);
++	}
++	return ok;
++}
++
++#endif /* _USBDROP_INSTALL_H_ */
+diff --git a/tools/ios27/s9plus/usbdrop/usbdrop_share.h b/tools/ios27/s9plus/usbdrop/usbdrop_share.h
+new file mode 100644
+index 00000000..4dcba50f
+--- /dev/null
++++ b/tools/ios27/s9plus/usbdrop/usbdrop_share.h
+@@ -0,0 +1,479 @@
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * usbdrop_share.h: one space seen from two sides -- a folder on the phone (the Files app's "On My iPhone/HAKIOS") and the
++ * FAT32 volume a computer gets over the USB cable. share_build() lays the folder out on an empty volume before the computer
++ * sees it; share_sync() brings what the computer changed back into the folder, as often as asked. A file changed on both sides
++ * since the build keeps the computer's bytes; one of the phone's that is not on the volume (left out by the build, or made
++ * since) is never written over: the computer's of that name gets a number.
++ * It runs as root in a folder that others can write to, so everything is done from the open folder down, a component at a time
++ * and never through a link (share_parent()); the volume is a computer's, so what one sync takes from it is bounded.
++ * usbdropd.c runs it over kern.hakios.usb_msc_data; tools/usbdrop_share_test.c over an image file.
++ */
++#ifndef _USBDROP_SHARE_H_
++#define _USBDROP_SHARE_H_
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <strings.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++#include "fatdrop.h"
++
++#define SHARE_DEPTH     16
++#define SHARE_BUF       (256u * 1024u)
++#define SHARE_TEMP      ".usbdrop-part"
++#define SHARE_ENTRIES   32768u                  /* the most entries one sync looks at: a damaged volume can name the same ones for ever */
++
++struct share_item {
++	char            *path;                  /* on the volume */
++	char            *host;                  /* below the folder: the same, but for characters FAT does not take */
++	uint64_t        hash;
++	uint32_t        size;
++	bool            dir, seen;
++};
++
++struct share {
++	fatdrop_read_fn read;
++	int             (*write)(void *ctx, uint64_t offset, const void *from, size_t len);
++	void            *ctx;
++	uint64_t        volume_bytes, budget;   /* budget: the most a build puts on the volume */
++	const char      *folder;
++	int             root;                   /* the folder, open while share_build() or share_sync() runs */
++	uid_t           uid;
++	gid_t           gid;
++	void            (*changed)(void *ctx, const char *path);        /* a file new or changed in the folder */
++	char            *(*name_nfc)(const char *name);                 /* composed characters, as Windows writes them; or NULL */
++	struct share_item *items;
++	size_t          n_items, cap_items;
++	unsigned        skipped;                /* files a build left out: no room, or a name twice */
++	unsigned        failed;                 /* entries the last sync could not bring over whole */
++	int             fail_code;
++	uint32_t        room_entries;           /* what this sync may still take */
++	uint64_t        room_bytes;
++	bool            again;                  /* a name changed its kind: what has it now is for another sync */
++	/* a build's */
++	struct fatdrop  v;
++	uint32_t        *fat, next, serial;
++	uint8_t         buf[SHARE_BUF];
++};
++
++static inline uint64_t
++share_hash(uint64_t h, const uint8_t *p, size_t n)
++{
++	/* FNV-1a's step over eight bytes at a time, folded: for telling a changed file, not for keeping one out */
++	for (; n >= 8; p += 8, n -= 8) {
++		uint64_t w;
++
++		memcpy(&w, p, 8);
++		h = (h ^ w) * 0x100000001b3ull;
++		h ^= h >> 29;
++	}
++	for (; n != 0; p++, n--) {
++		h = (h ^ *p) * 0x100000001b3ull;
++	}
++	return h;
++}
++#define SHARE_HASH0     0xcbf29ce484222325ull
++
++static inline struct share_item *
++share_find(struct share *s, const char *path)
++{
++	for (size_t i = 0; i < s->n_items; i++) {
++		if (strcmp(s->items[i].path, path) == 0) {
++			return &s->items[i];
++		}
++	}
++	return NULL;
++}
++
++/* does something on the volume have this path (host: this place in the folder), whatever the case of its letters? */
++static inline bool
++share_taken(const struct share *s, const char *path, bool host)
++{
++	for (size_t i = 0; i < s->n_items; i++) {
++		if (strcasecmp(host ? s->items[i].host : s->items[i].path, path) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline struct share_item *
++share_add(struct share *s, const char *path, const char *host, bool dir)
++{
++	struct share_item *it;
++
++	if (s->n_items == s->cap_items) {
++		size_t cap = s->cap_items != 0 ? s->cap_items * 2 : 64;
++		void *p = realloc(s->items, cap * sizeof(*it));
++
++		if (p == NULL) {
++			return NULL;
++		}
++		s->items = p;
++		s->cap_items = cap;
++	}
++	it = &s->items[s->n_items];
++	memset(it, 0, sizeof(*it));
++	it->path = strdup(path);
++	it->host = strdup(host);
++	it->dir = dir;
++	it->seen = true;
++	if (it->path == NULL || it->host == NULL) {
++		free(it->path);
++		free(it->host);
++		return NULL;
++	}
++	s->n_items++;
++	return it;
++}
++
++static inline void
++share_forget(struct share *s)
++{
++	for (size_t i = 0; i < s->n_items; i++) {
++		free(s->items[i].path);
++		free(s->items[i].host);
++	}
++	free(s->items);
++	s->items = NULL;
++	s->n_items = s->cap_items = 0;
++}
++
++static inline bool
++share_join(char *out, size_t cap, const char *a, const char *b)
++{
++	int n = a[0] != 0 ? snprintf(out, cap, "%s/%s", a, b) : snprintf(out, cap, "%s", b);
++
++	return n > 0 && (size_t)n < cap;
++}
++
++/* the folder, for s->root; it has to be a directory of its owner's (s->uid), not a link to somebody else's */
++static inline int
++share_open_root(struct share *s)
++{
++	struct stat st;
++
++	s->root = open(s->folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++	if (s->root >= 0 && (fstat(s->root, &st) != 0 || st.st_uid != s->uid)) {
++		close(s->root);
++		s->root = -1;
++	}
++	return s->root < 0 ? -1 : 0;
++}
++
++/* the directory that holds host, open, and *last, host's last component; -1: something on the way is no directory (or a link) */
++static inline int
++share_parent(const struct share *s, const char *host, const char **last)
++{
++	int fd = openat(s->root, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++
++	for (const char *slash; fd >= 0 && (slash = strchr(host, '/')) != NULL; host = slash + 1) {
++		char part[PATH_MAX];
++		int next = -1;
++
++		if ((size_t)(slash - host) < sizeof(part)) {
++			memcpy(part, host, (size_t)(slash - host));
++			part[slash - host] = 0;
++			next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++		}
++		close(fd);
++		fd = next;
++	}
++	*last = host;
++	return fd;
++}
++
++#include "usbdrop_build.h"       /* the folder onto the volume: share_build() */
++
++/* ---- the volume back into the folder ---- */
++
++struct share_walk {
++	struct share    *s;
++	const char      *path, *host;
++	int             depth;
++	uint32_t        cluster;                /* the directory's first */
++	const struct share_walk *up;
++};
++
++struct share_sink {
++	uint64_t        hash;
++	int             fd;
++};
++
++static inline int
++share_sink(void *ctx, const void *data, size_t len)
++{
++	struct share_sink *k = ctx;
++
++	k->hash = share_hash(k->hash, data, len);
++	for (size_t put = 0; k->fd >= 0 && put < len;) {
++		ssize_t n = write(k->fd, (const uint8_t *)data + put, len - put);
++
++		if (n <= 0) {
++			return -2;
++		}
++		put += (size_t)n;
++	}
++	return 0;
++}
++
++/* a new file's place in the folder is another's, which the volume does not have: "name 2.ext", and so on. false: none is free */
++static inline bool
++share_other_name(char *host, size_t cap, int in, const char **last)
++{
++	char plain[PATH_MAX];
++	const char *base, *dot;
++	struct stat st;
++
++	snprintf(plain, sizeof(plain), "%s", host);
++	base = strrchr(plain, '/') != NULL ? strrchr(plain, '/') + 1 : plain;
++	dot = strrchr(base, '.');
++	if (dot == NULL || dot == base) {
++		dot = base + strlen(base);
++	}
++	for (int n = 2; n < 1000; n++) {
++		int len = snprintf(host, cap, "%.*s %d%s", (int)(dot - plain), plain, n, dot);
++
++		if (len < 0 || (size_t)len >= cap) {
++			return false;
++		}
++		*last = host + (base - plain);
++		if (fstatat(in, *last, &st, AT_SYMLINK_NOFOLLOW) != 0) {
++			return errno == ENOENT;
++		}
++	}
++	return false;
++}
++
++static inline int share_take(void *ctx, const struct fatdrop_file *f);
++
++/*
++ * One entry of the volume. (A file's hash does not depend on the pieces it is read in: they are whole clusters, multiples
++ * of the eight bytes share_hash() takes at once, but for the file's end, which is the end on both sides.)
++ */
++static inline int
++share_take_one(void *ctx, const struct fatdrop_file *f)
++{
++	struct share_walk *w = ctx;
++	struct share *s = w->s;
++	char path[PATH_MAX], host[PATH_MAX], full[PATH_MAX];
++	const char *last;
++	struct share_item *it;
++	struct share_sink k = { SHARE_HASH0, -1 };
++	struct stat st;
++	int r, in;
++
++	if (f->name[0] == 0 || f->name[0] == '.' || strchr(f->name, '/') != NULL || (f->attr & 0x06) == 0x06 ||
++	    !share_join(path, sizeof(path), w->path, f->name)) {
++		return 0;                       /* the computer's own (System Volume Information), or no name for a file here */
++	}
++	it = share_find(s, path);
++	if (it != NULL && it->dir != ((f->attr & 0x10) != 0)) {
++		s->again = true;
++		return 0;                       /* a file became a directory or back: the next sync, when the old one is gone */
++	}
++	if (!share_join(host, sizeof(host), w->host, f->name) || (it != NULL && snprintf(host, sizeof(host), "%s", it->host) < 0) ||
++	    !share_join(full, sizeof(full), s->folder, host)) {
++		return 0;
++	}
++	if (f->attr & 0x10) {
++		struct share_walk sub = { s, path, host, w->depth + 1, f->first_cluster, w };
++
++		if (sub.depth >= SHARE_DEPTH) {
++			return 0;
++		}
++		for (const struct share_walk *up = w; up != NULL; up = up->up) {
++			if (up->cluster == sub.cluster && sub.cluster != 0) {
++				return -1;      /* a directory inside itself */
++			}
++		}
++		if (it == NULL) {
++			if ((in = share_parent(s, host, &last)) < 0) {
++				return -2;
++			}
++			if (mkdirat(in, last, 0755) == 0) {
++				r = fchownat(in, last, s->uid, s->gid, AT_SYMLINK_NOFOLLOW);
++			} else {
++				r = errno == EEXIST && fstatat(in, last, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode) ? 0 : -1;
++			}
++			close(in);
++			if (r != 0) {
++				return -2;
++			}
++			if (share_add(s, path, host, true) == NULL) {
++				return -2;
++			}
++		} else {
++			it->seen = true;
++		}
++		return f->first_cluster == 0 ? 0 : fatdrop_list(&s->v, f->first_cluster, share_take, &sub);
++	}
++	if (it != NULL) {
++		it->seen = true;
++	}
++	if (f->size > s->room_bytes) {
++		return -1;                      /* the volume cannot hold so much: files that share their clusters */
++	}
++	s->room_bytes -= f->size;
++	if ((r = fatdrop_extract(&s->v, f, share_sink, &k, s->buf, sizeof(s->buf))) != 0) {
++		return r;
++	}
++	if (it != NULL && it->size == f->size && it->hash == k.hash) {
++		return 0;
++	}
++	/* in the folder but not on the volume: the phone's own, and not to be lost. (With the same letters in another case it is
++	 * the volume's after all, renamed there, where the folder does not tell the case.) */
++	if ((in = share_parent(s, host, &last)) < 0) {
++		return -2;
++	}
++	if (it == NULL && fstatat(in, last, &st, AT_SYMLINK_NOFOLLOW) == 0 && !share_taken(s, host, true) &&
++	    (!share_other_name(host, sizeof(host), in, &last) || !share_join(full, sizeof(full), s->folder, host))) {
++		close(in);
++		return -2;
++	}
++	(void)unlinkat(s->root, SHARE_TEMP, 0);
++	k.hash = SHARE_HASH0;
++	if ((k.fd = openat(s->root, SHARE_TEMP, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644)) < 0) {
++		close(in);
++		return -2;
++	}
++	r = fatdrop_extract(&s->v, f, share_sink, &k, s->buf, sizeof(s->buf));
++	if (fchown(k.fd, s->uid, s->gid) != 0 && r == 0) {
++		r = -2;
++	}
++	if (close(k.fd) != 0 || r != 0 || renameat(s->root, SHARE_TEMP, in, last) != 0) {
++		(void)unlinkat(s->root, SHARE_TEMP, 0);
++		close(in);
++		return r != 0 ? r : -2;
++	}
++	close(in);
++	if (it == NULL && (it = share_add(s, path, host, false)) == NULL) {
++		return -2;
++	}
++	it->hash = k.hash;
++	it->size = f->size;
++	if (s->changed != NULL) {
++		s->changed(s->ctx, full);
++	}
++	return 0;
++}
++
++/* what cannot be brought over (cut off in the middle, no room) is counted, and does not keep the rest from it */
++static inline int
++share_take(void *ctx, const struct fatdrop_file *f)
++{
++	struct share *s = ((struct share_walk *)ctx)->s;
++	int r;
++
++	if (s->room_entries == 0) {
++		s->failed++;
++		s->fail_code = -1;
++		return -1;
++	}
++	s->room_entries--;
++	r = share_take_one(ctx, f);
++	if (r != 0) {
++		s->failed++;
++		s->fail_code = r;
++	}
++	return 0;
++}
++
++/*
++ * 0: the folder has what the volume has. 1: almost, call it again. -1: the volume does not read as whole (the computer is at
++ * work on it), -2: the folder could not be written; what is whole is there then, s->failed entries are not, and nothing
++ * is deleted. still() says whether the computer has left the volume alone since.
++ */
++static inline int
++share_sync_open(struct share *s, bool (*still)(void *ctx))
++{
++	struct share_walk w = { s, "", "", 0, 0, NULL };
++	size_t keep = 0;
++	int r;
++
++	if (fatdrop_open(&s->v, s->read, s->ctx, s->volume_bytes) != 0) {
++		return -1;
++	}
++	for (size_t i = 0; i < s->n_items; i++) {
++		s->items[i].seen = false;
++	}
++	s->failed = 0;
++	s->fail_code = 0;
++	s->again = false;
++	s->room_entries = SHARE_ENTRIES;
++	/* (a few times what fits: files whose copying was cut off say a size that they do not have) */
++	s->room_bytes = 4 * (uint64_t)s->v.cluster_count * s->v.cluster_bytes;
++	w.cluster = s->v.root_cluster;
++	r = fatdrop_list(&s->v, 0, share_take, &w);
++	if (r != 0 || s->failed != 0) {
++		return r != 0 ? r : s->fail_code;
++	}
++	if (still != NULL && !still(s->ctx)) {
++		return -1;
++	}
++	/* what the computer deleted: the last first, so that a directory comes after what was in it */
++	for (size_t i = s->n_items; i-- > 0;) {
++		struct share_item *it = &s->items[i];
++		struct stat st;
++		const char *last;
++		int in;
++
++		if (it->seen || (in = share_parent(s, it->host, &last)) < 0) {
++			continue;
++		}
++		if (it->dir) {
++			(void)unlinkat(in, last, AT_REMOVEDIR); /* stays when the phone has put something into it */
++		} else if (fstatat(in, last, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == it->size) {
++			struct stat is;
++			bool renamed = false;
++
++			/* only the case of its letters changed, in a folder that does not tell: the file is there under its new name */
++			for (size_t j = 0; j < s->n_items && !renamed; j++) {
++				const char *name;
++				int at;
++
++				if (!s->items[j].seen || strcasecmp(s->items[j].host, it->host) != 0 ||
++				    (at = share_parent(s, s->items[j].host, &name)) < 0) {
++					continue;
++				}
++				renamed = fstatat(at, name, &is, AT_SYMLINK_NOFOLLOW) == 0 && is.st_ino == st.st_ino && is.st_dev == st.st_dev;
++				close(at);
++			}
++			if (!renamed) {
++				(void)unlinkat(in, last, 0);    /* (another size: changed on the phone meanwhile, and kept) */
++			}
++		}
++		close(in);
++	}
++	for (size_t i = 0; i < s->n_items; i++) {
++		if (s->items[i].seen) {
++			s->items[keep++] = s->items[i];
++		} else {
++			free(s->items[i].path);
++			free(s->items[i].host);
++		}
++	}
++	s->n_items = keep;
++	return s->again ? 1 : 0;
++}
++
++static inline int
++share_sync(struct share *s, bool (*still)(void *ctx))
++{
++	int r;
++
++	if (share_open_root(s) != 0) {
++		return -2;
++	}
++	r = share_sync_open(s, still);
++	close(s->root);
++	return r;
++}
++
++#endif /* _USBDROP_SHARE_H_ */
+diff --git a/tools/ios27/s9plus/usbdrop/usbdropd.c b/tools/ios27/s9plus/usbdrop/usbdropd.c
+new file mode 100644
+index 00000000..df557c88
+--- /dev/null
++++ b/tools/ios27/s9plus/usbdrop/usbdropd.c
+@@ -0,0 +1,615 @@
++/* SPDX-License-Identifier: MIT-0 */
++/*
++ * usbdropd: files over the USB cable, as on an Android phone. When a computer has configured the phone's USB port, the phone
++ * asks "Charge only" or "Transfer files" (a system alert). With the second the computer gets a disk (the kernel's usb_msc=1,
++ * drivers/usb/function/hakios.usb_msc.c: Windows, macOS and Linux need nothing installed), and that disk is the folder
++ * HAKIOS under "On My iPhone" in the Files app: what is in the folder is on the disk, and what the computer puts there
++ * comes into the folder while the cable is still in (usbdrop_share.h). An .ipa that arrives is offered for installation.
++ *
++ * What it cannot do: the disk lives in memory (usb_msc_mb), so it is for hundreds of megabytes, not for a whole library; and
++ * what the phone adds to the folder while a computer has the disk is on the disk from the next connection on.
++ *
++ * A launchd job, root (com.hakios.usbdropd.plist). Without the function in the kernel it ends at once.
++ */
++#include <CoreFoundation/CoreFoundation.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <sys/sysctl.h>
++#include "usbdrop_share.h"
++
++#define GROUPS          "/private/var/mobile/Containers/Shared/AppGroup"
++#define FOLDER          "HAKIOS"
++#define TICK_MS         300
++#define QUIET_MS        2000            /* no write for so long: the computer is through with a file */
++#define RETRY_MS        10000           /* what could not be brought over is tried again after so long */
++#define GONE_MS         3000            /* the port unconfigured for so long: unplugged, and no mere bus reset */
++
++/* CoreFoundation's alerts: in iOS's CoreFoundation, but the SDK's header keeps them for the Mac (as in phone/ios/phone_ask.c) */
++typedef struct __CFUserNotification *alert_t;
++extern alert_t alert_make(CFAllocatorRef, CFTimeInterval, CFOptionFlags, SInt32 *, CFDictionaryRef) __asm("_CFUserNotificationCreate");
++extern SInt32 alert_answer(alert_t, CFTimeInterval, CFOptionFlags *) __asm("_CFUserNotificationReceiveResponse");
++extern SInt32 alert_cancel(alert_t) __asm("_CFUserNotificationCancel");
++extern const CFStringRef key_title __asm("_kCFUserNotificationAlertHeaderKey");
++extern const CFStringRef key_text __asm("_kCFUserNotificationAlertMessageKey");
++extern const CFStringRef key_button __asm("_kCFUserNotificationDefaultButtonTitleKey");
++extern const CFStringRef key_button2 __asm("_kCFUserNotificationAlternateButtonTitleKey");
++extern const CFStringRef key_top __asm("_kCFUserNotificationAlertTopMostKey");
++#define ALERT_PLAIN     1ul
++#define ALERT_NO_BUTTON 32ul            /* kCFUserNotificationNoDefaultButtonFlag */
++
++static struct share share;
++static char folder[PATH_MAX];
++static bool polish;
++static uint64_t wrote_at_sync;
++static bool unsynced;                   /* the last sync did not bring everything over */
++static char *arrived[64];               /* .ipa files that came, not offered yet */
++static unsigned n_arrived;
++
++static void
++say(const char *format, ...)
++{
++	va_list ap;
++
++	va_start(ap, format);
++	fputs("usbdropd: ", stdout);
++	vprintf(format, ap);
++	fputc('\n', stdout);
++	fflush(stdout);
++	va_end(ap);
++}
++
++#define T(pl, en)       (polish ? (pl) : (en))
++
++#include "usbdrop_install.h"
++
++static uint64_t
++now_ms(void)
++{
++	return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
++}
++
++static uint64_t
++number(const char *name)
++{
++	uint8_t raw[8] = { 0 };
++	size_t len = sizeof(raw);
++	uint64_t v = 0;
++
++	if (sysctlbyname(name, raw, &len, NULL, 0) != 0) {
++		return 0;
++	}
++	memcpy(&v, raw, len);
++	return v;
++}
++
++static int
++set(const char *name, int v)
++{
++	int r = sysctlbyname(name, NULL, NULL, &v, sizeof(v));
++
++	if (r != 0) {
++		say("%s=%d: %s", name, v, strerror(errno));
++	}
++	return r;
++}
++
++static bool
++configured(void)
++{
++	char state[32] = "";
++	size_t len = sizeof(state) - 1;
++
++	return sysctlbyname("kern.hakios.usb.state", state, &len, NULL, 0) == 0 && strcmp(state, "configured") == 0;
++}
++
++/* ---- the volume, through the kernel ---- */
++
++static int
++volume_read(void *ctx, uint64_t offset, void *to, size_t len)
++{
++	(void)ctx;
++	while (len != 0) {
++		size_t n = len < 512 * 1024 ? len : 512 * 1024, got = n;
++
++		if (sysctlbyname("kern.hakios.usb_msc_data", to, &got, &offset, sizeof(offset)) != 0 || got != n) {
++			return -1;
++		}
++		offset += n;
++		to = (uint8_t *)to + n;
++		len -= n;
++	}
++	return 0;
++}
++
++static int
++volume_write(void *ctx, uint64_t offset, const void *from, size_t len)
++{
++	static struct { uint64_t at; uint8_t data[256 * 1024]; } __attribute__((packed)) piece;
++
++	(void)ctx;
++	while (len != 0) {
++		size_t n = len < sizeof(piece.data) ? len : sizeof(piece.data);
++
++		piece.at = offset;
++		memcpy(piece.data, from, n);
++		if (sysctlbyname("kern.hakios.usb_msc_data", NULL, NULL, &piece, sizeof(piece.at) + n) != 0) {
++			return -1;
++		}
++		offset += n;
++		from = (const uint8_t *)from + n;
++		len -= n;
++	}
++	return 0;
++}
++
++static char *
++name_nfc(const char *name)
++{
++	CFStringRef s = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
++	CFMutableStringRef m = s != NULL ? CFStringCreateMutableCopy(NULL, 0, s) : NULL;
++	char out[1100];
++	bool ok = false;
++
++	if (m != NULL) {
++		CFStringNormalize(m, kCFStringNormalizationFormC);
++		ok = CFStringGetCString(m, out, sizeof(out), kCFStringEncodingUTF8);
++		CFRelease(m);
++	}
++	if (s != NULL) {
++		CFRelease(s);
++	}
++	return ok ? strdup(out) : NULL;
++}
++
++/* ---- alerts ---- */
++
++static alert_t
++alert_open(const char *title, const char *text, const char *button, const char *button2, CFTimeInterval lasts)
++{
++	CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	const CFStringRef keys[] = { key_title, key_text, key_button, key_button2 };
++	const char *const values[] = { title, text, button, button2 };
++	SInt32 error = 0;
++	CFStringRef v;
++	alert_t a;
++
++	for (int i = 0; i < 4; i++) {
++		v = values[i] != NULL ? CFStringCreateWithCString(NULL, values[i], kCFStringEncodingUTF8) : NULL;
++
++		if (v != NULL) {
++			CFDictionarySetValue(d, keys[i], v);
++			CFRelease(v);
++		}
++	}
++	CFDictionarySetValue(d, key_top, kCFBooleanTrue);
++	/* SpringBoard's own keys: on the lock screen as well (the cable goes in while the phone is locked), and there until answered */
++	if ((v = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8)) != NULL) {
++		CFDictionarySetValue(d, CFSTR("SBUserNotificationLockScreenAlertHeader"), v);
++		CFRelease(v);
++	}
++	if ((v = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8)) != NULL) {
++		CFDictionarySetValue(d, CFSTR("SBUserNotificationLockScreenAlertMessage"), v);
++		CFRelease(v);
++	}
++	CFDictionarySetValue(d, CFSTR("SBUserNotificationDismissOnLock"), kCFBooleanFalse);
++	CFDictionarySetValue(d, CFSTR("SBUserNotificationDontDismissOnUnlock"), kCFBooleanTrue);
++	CFDictionarySetValue(d, CFSTR("SBUserNotificationAllowMenuButtonDismissal"), kCFBooleanFalse);
++	a = alert_make(NULL, lasts, ALERT_PLAIN | (button == NULL ? ALERT_NO_BUTTON : 0), &error, d);
++	CFRelease(d);
++	if (a != NULL && error != 0) {
++		CFRelease(a);
++		a = NULL;
++	}
++	return a;
++}
++
++static void
++alert_close(alert_t a)
++{
++	if (a != NULL) {
++		(void)alert_cancel(a);
++		CFRelease(a);
++	}
++}
++
++/* something to be read: closes itself, and nobody waits for it */
++static void
++tell(const char *title, const char *text)
++{
++	static alert_t last;
++
++	say("%s: %s", title, text);
++	alert_close(last);
++	last = alert_open(title, text, "OK", NULL, 60);
++}
++
++/* ---- the space ---- */
++
++/* the Files app's own storage ("On My iPhone"): the app group of its file provider, found by its container's record */
++static bool
++find_folder(void)
++{
++	DIR *dir = opendir(GROUPS);
++	struct dirent *de;
++	bool found = false;
++
++	while (dir != NULL && !found && (de = readdir(dir)) != NULL) {
++		char path[PATH_MAX], id[256];
++		CFDictionaryRef d;
++
++		if (de->d_name[0] == '.' ||
++		    snprintf(path, sizeof(path), "%s/%s/.com.apple.mobile_container_manager.metadata.plist", GROUPS, de->d_name) >= (int)sizeof(path) ||
++		    (d = plist_read(AT_FDCWD, path)) == NULL) {
++			continue;
++		}
++		if (plist_string(d, CFSTR("MCMMetadataIdentifier"), id, sizeof(id)) && strcmp(id, "group.com.apple.FileProvider.LocalStorage") == 0) {
++			snprintf(path, sizeof(path), "%s/%s/File Provider Storage", GROUPS, de->d_name);
++			if (mkdir(path, 0755) == 0) {
++				(void)lchown(path, MOBILE, MOBILE);
++			}
++			snprintf(folder, sizeof(folder), "%s/%s", path, FOLDER);
++			found = true;
++		}
++		CFRelease(d);
++	}
++	if (dir != NULL) {
++		closedir(dir);
++	}
++	if (found) {
++		struct stat st;
++
++		if (mkdir(folder, 0755) == 0) {
++			(void)lchown(folder, MOBILE, MOBILE);
++		}
++		found = lstat(folder, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == MOBILE;
++	}
++	return found;
++}
++
++static void
++changed(void *ctx, const char *path)
++{
++	size_t n = strlen(path);
++
++	(void)ctx;
++	say("came: %s", path + strlen(folder) + 1);
++	if (n < 4 || strcasecmp(path + n - 4, ".ipa") != 0) {
++		return;
++	}
++	for (unsigned i = 0; i < n_arrived; i++) {
++		if (strcmp(arrived[i], path) == 0) {
++			return;
++		}
++	}
++	if (n_arrived < sizeof(arrived) / sizeof(arrived[0]) && (arrived[n_arrived] = strdup(path)) != NULL) {
++		n_arrived++;
++	}
++}
++
++static bool
++still(void *ctx)
++{
++	(void)ctx;
++	return number("kern.hakios.usb_msc_wrote") == wrote_at_sync;
++}
++
++static void
++sync_now(void)
++{
++	int r = 1;
++
++	for (int i = 0; r == 1 && i < 3; i++) {
++		wrote_at_sync = number("kern.hakios.usb_msc_wrote");
++		r = share_sync(&share, still);
++	}
++	unsynced = r != 0;
++	if (unsynced) {
++		say("the folder is not up to date yet (%d, %u entries)", r, share.failed);
++	}
++}
++
++static bool
++open_space(void)
++{
++	alert_t wait = alert_open(T("Przesyłanie plików", "File transfer"), T("Przygotowuję dysk HAKIOS…", "Preparing the HAKIOS disk…"), NULL, NULL, 120);
++	bool ok = false;
++
++	if (!find_folder()) {
++		tell(T("Przesyłanie plików", "File transfer"), T("Nie ma jeszcze pamięci aplikacji Pliki. Otwórz ją raz i podłącz kabel ponownie.",
++		    "The Files app has no storage yet. Open it once and plug the cable in again."));
++	} else if (set("kern.hakios.usb_msc_format", 1) != 0) {
++		tell(T("Przesyłanie plików", "File transfer"), T("Nie udało się przygotować dysku. Podłącz kabel ponownie.",
++		    "The disk could not be prepared. Plug the cable in again."));
++	} else {
++		share.folder = folder;
++		share.budget = share.volume_bytes / 2;          /* the other half is for what the computer brings */
++		ok = share_build(&share) == 0;
++		if (!ok) {
++			say("the folder could not be laid out: an empty disk");
++			share_forget(&share);
++			ok = set("kern.hakios.usb_msc_format", 1) == 0;
++		}
++		say("%zu entries on the disk, %u left out", share.n_items, share.skipped);
++		wrote_at_sync = number("kern.hakios.usb_msc_wrote");
++		unsynced = false;
++		ok = ok && set("kern.hakios.usb_msc_media", 1) == 0;
++	}
++	alert_close(wait);
++	if (ok && share.skipped != 0) {
++		char text[256];
++
++		snprintf(text, sizeof(text), T("Na dysku nie zmieściło się plików: %u. Są nadal w aplikacji Pliki.",
++		    "Files that did not fit on the disk: %u. They are still in the Files app."), share.skipped);
++		tell(T("Przesyłanie plików", "File transfer"), text);
++	}
++	return ok;
++}
++
++static void
++close_space(void)
++{
++	(void)set("kern.hakios.usb_msc_media", 0);
++	for (int i = 0; i < 20 && number("kern.hakios.usb_msc_present") != 0 && configured(); i++) {
++		usleep(50000);
++	}
++	if (number("kern.hakios.usb_msc_wrote") != wrote_at_sync || unsynced) {
++		sync_now();
++	}
++	if (unsynced) {                 /* the last chance: the disk goes now */
++		tell(T("Przesyłanie plików", "File transfer"), T("Nie wszystko zostało przesłane: kabel odłączono w trakcie kopiowania albo w telefonie brakuje miejsca. "
++		    "Skopiuj brakujące pliki ponownie.", "Not everything was transferred: the cable was pulled out while copying, or the phone is full. "
++		    "Copy what is missing again."));
++		unsynced = false;
++	}
++	share_forget(&share);
++	(void)set("kern.hakios.usb_msc_format", 1);     /* the memory goes back */
++}
++
++/* ---- what is asked ---- */
++
++enum asked { NOTHING, HOW, INSTALL };
++
++static alert_t question;
++static enum asked asked;
++
++/* last: the volume is gone, so a file that is not whole now never will be */
++static void
++offer_next(bool last)
++{
++	while (question == NULL && n_arrived != 0) {
++		char text[900], *path = arrived[0];
++		struct ipazip z;
++		int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++		bool whole = fd >= 0 && ipazip_open(&z, fd) == 0;
++
++		if (fd >= 0) {
++			close(fd);
++		}
++		if (whole) {
++			ipazip_close(&z);
++			snprintf(text, sizeof(text), "%s", strrchr(path, '/') + 1);
++			question = alert_open(T("Zainstalować aplikację?", "Install the application?"), text, T("Zainstaluj", "Install"),
++			    T("Nie teraz", "Not now"), 0);
++			asked = INSTALL;
++			return;                 /* (no alert yet: SpringBoard is not there; asked again at the next tick) */
++		}
++		if (!last) {
++			return;                 /* still being copied: it is looked at again after the next sync */
++		}
++		if (fd >= 0) {
++			snprintf(text, sizeof(text), "%s: %s", strrchr(path, '/') + 1, z.error);
++			tell(T("Tego pliku nie da się zainstalować", "This file cannot be installed"), text);
++		}
++		free(path);
++		memmove(arrived, arrived + 1, --n_arrived * sizeof(arrived[0]));
++	}
++}
++
++static void
++answered_install(bool yes)
++{
++	char name[256] = "", why[256], text[700], *path = arrived[0];
++
++	memmove(arrived, arrived + 1, --n_arrived * sizeof(arrived[0]));
++	if (yes) {
++		alert_t wait = alert_open(T("Instaluję…", "Installing…"), strrchr(path, '/') + 1, NULL, NULL, 600);
++		bool ok = install(path, name, sizeof(name), why, sizeof(why));
++
++		alert_close(wait);
++		if (ok) {
++			tell(T("Zainstalowano", "Installed"), name);
++		} else {
++			snprintf(text, sizeof(text), "%s: %s", name[0] != 0 ? name : strrchr(path, '/') + 1, why);
++			tell(T("Nie udało się zainstalować", "Not installed"), text);
++		}
++	}
++	free(path);
++}
++
++/* /private/var/db/usbdrop.mode: "off" never asks, "always" gives the disk without asking; anything else, or none: asks */
++static int
++mode(void)
++{
++	char m[16] = "";
++	int fd = open("/private/var/db/usbdrop.mode", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++
++	if (fd >= 0) {
++		(void)read(fd, m, sizeof(m) - 1);
++		close(fd);
++	}
++	return strncmp(m, "off", 3) == 0 ? 1 : strncmp(m, "always", 6) == 0 ? 2 : 0;
++}
++
++/* what was answered for this cable: a daemon started again while the cable is in does not ask again. The cable is known by this start of
++ * the phone and the number of bus resets so far */
++#define ANSWERED        "/private/var/db/usbdrop.answered"
++
++static void
++cable_name(char *s, size_t cap)
++{
++	char boot[40] = "";
++	size_t n = sizeof(boot) - 1;
++
++	(void)sysctlbyname("kern.bootsessionuuid", boot, &n, NULL, 0);
++	snprintf(s, cap, "%s %llu", boot, (unsigned long long)number("kern.hakios.usb.resets"));
++}
++
++static void
++answered(int how)               /* 1 charge, 2 files, 0 forget it */
++{
++	char s[64];
++	int fd;
++
++	if (how == 0) {
++		(void)unlink(ANSWERED);
++		return;
++	}
++	cable_name(s, sizeof(s));
++	if ((fd = open(ANSWERED, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644)) >= 0) {
++		dprintf(fd, "%d %s", how, s);
++		close(fd);
++	}
++}
++
++static int
++answer_before(void)
++{
++	char s[64], was[80] = "";
++	int fd = open(ANSWERED, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++
++	if (fd < 0) {
++		return 0;
++	}
++	(void)read(fd, was, sizeof(was) - 1);
++	close(fd);
++	cable_name(s, sizeof(s));
++	return (was[0] == '1' || was[0] == '2') && was[1] == ' ' && strcmp(was + 2, s) == 0 ? was[0] - '0' : 0;
++}
++
++extern int memorystatus_control(uint32_t, int32_t, uint32_t, void *, size_t);
++
++static void
++spare_me(void)
++{
++	struct { int32_t priority; uint64_t user_data; } p = { 120, 0 };       /* as what plays music: above the applications on the screen */
++
++	if (memorystatus_control(2 /* MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES */, getpid(), 0, &p, sizeof(p)) != 0) {
++		say("no memory priority: %s", strerror(errno));
++	}
++}
++
++int
++main(int argc, char **argv)
++{
++	uint64_t seen_at = 0, moved_at = 0, wrote = 0;
++	bool plugged = false, open_now = false;
++	CFDictionaryRef globals;
++	int ejects;
++
++	if (argc == 3 && strcmp(argv[1], "install") == 0) {     /* by hand: usbdropd install FILE.ipa */
++		char name[256] = "", why[256];
++		bool ok = install(argv[2], name, sizeof(name), why, sizeof(why));
++
++		printf("%s: %s\n", name, ok ? "installed" : why);
++		return ok ? 0 : 1;
++	}
++	share = (struct share){ .read = volume_read, .write = volume_write, .volume_bytes = number("kern.hakios.usb_msc_size"), .uid = MOBILE,
++	    .gid = MOBILE, .changed = changed, .name_nfc = name_nfc };
++	if (share.volume_bytes == 0) {
++		return 0;                       /* no usb_msc=1 */
++	}
++	signal(SIGPIPE, SIG_IGN);
++	spare_me();
++	if ((globals = plist_read(AT_FDCWD, "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist")) != NULL) {
++		CFArrayRef a = CFDictionaryGetValue(globals, CFSTR("AppleLanguages"));
++
++		if (a != NULL && CFGetTypeID(a) == CFArrayGetTypeID() && CFArrayGetCount(a) > 0) {
++			CFStringRef first = CFArrayGetValueAtIndex(a, 0);
++
++			polish = CFGetTypeID(first) == CFStringGetTypeID() && CFStringHasPrefix(first, CFSTR("pl"));
++		}
++		CFRelease(globals);
++	}
++	say("a disk of %llu MB is there to be offered", share.volume_bytes >> 20);
++	ejects = (int)number("kern.hakios.usb_msc_ejects");
++	(void)find_folder();                    /* the folder is in the Files app before the first cable */
++	if (number("kern.hakios.usb_msc_media") != 0) {
++		(void)set("kern.hakios.usb_msc_media", 0);      /* a run before this one ended with it open */
++	}
++	for (;; usleep((plugged || n_arrived != 0 ? TICK_MS : 1000) * 1000)) {   /* no hurry, and less battery, without a cable */
++		uint64_t now = now_ms(), w;
++		CFOptionFlags flags = 0;
++
++		if (configured()) {
++			seen_at = now;
++			if (!plugged) {
++				plugged = true;
++				int before = mode() == 0 ? answer_before() : 0;
++
++				asked = mode() == 0 && before == 0 ? HOW : NOTHING;
++				if (mode() == 2 || before == 2) {
++					open_now = open_space();
++					ejects = (int)number("kern.hakios.usb_msc_ejects");
++					wrote = wrote_at_sync;
++				}
++				alert_close(question);
++				question = NULL;
++			}
++		} else if (plugged && now - seen_at > GONE_MS) {
++			say("unplugged");
++			answered(0);
++			plugged = false;
++			if (asked == HOW) {
++				alert_close(question);
++				question = NULL;
++				asked = NOTHING;
++			}
++			if (open_now) {
++				open_now = false;
++				close_space();
++			}
++		}
++		if (asked == HOW && question == NULL) {
++			question = alert_open(T("Połączono z komputerem", "Connected to a computer"),
++			    T("Do czego użyć połączenia USB?", "What is the USB connection for?"), T("Tylko ładowanie", "Charge only"),
++			    T("Przesył plików", "Transfer files"), 0);
++		}
++		if (question != NULL && alert_answer(question, 0.05, &flags) == 0) {
++			bool second = (flags & 3) == 1, first = (flags & 3) == 0;
++			enum asked what = asked;
++
++			CFRelease(question);
++			question = NULL;
++			asked = NOTHING;
++			if (what == HOW) {
++				say("chosen: %s (%lx)", second ? "files" : first ? "charging" : "nothing", (unsigned long)flags);
++				answered(second ? 2 : 1);
++				open_now = second && open_space();
++				ejects = (int)number("kern.hakios.usb_msc_ejects");
++				wrote = wrote_at_sync;
++			} else if (what == INSTALL && n_arrived != 0) {
++				answered_install(first);
++			}
++		}
++		if (open_now) {
++			if ((int)number("kern.hakios.usb_msc_ejects") != ejects) {
++				say("ejected by the computer");
++				answered(1);
++				open_now = false;
++				close_space();
++			} else if ((w = number("kern.hakios.usb_msc_wrote")) != wrote) {
++				wrote = w;
++				moved_at = now;
++			} else if ((w != wrote_at_sync && now - moved_at > QUIET_MS) || (unsynced && now - moved_at > RETRY_MS)) {
++				sync_now();
++				moved_at = now_ms();
++				continue;               /* (now is from before it) */
++			}
++		}
++		if (asked == NOTHING || question == NULL) {
++			if (asked != HOW) {
++				offer_next(!open_now);
++			}
++		}
++	}
++}
+diff --git a/tools/ios27/s9plus/usbdrop/usbdropd.entitlements b/tools/ios27/s9plus/usbdrop/usbdropd.entitlements
+new file mode 100644
+index 00000000..fc284615
+--- /dev/null
++++ b/tools/ios27/s9plus/usbdrop/usbdropd.entitlements
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<!-- SpringBoard cancels the alerts of a process without it -->
++	<key>com.apple.springboard.CFUserNotification</key>
++	<true/>
++</dict>
++</plist>
 diff --git a/tools/ios27/s9plus/vq.c b/tools/ios27/s9plus/vq.c
 new file mode 100644
 index 00000000..d41014ea

@@ -850,7 +850,7 @@ index f734f08c..922f12e2 100644
  
  static uint64_t
 diff --git a/drivers/usb/hakios.dwc3.c b/drivers/usb/hakios.dwc3.c
-index 04fec0dd..a3cf2b6a 100644
+index 04fec0dd..854de02a 100644
 --- a/drivers/usb/hakios.dwc3.c
 +++ b/drivers/usb/hakios.dwc3.c
 @@ -147,6 +147,7 @@
@@ -861,12 +861,25 @@ index 04fec0dd..a3cf2b6a 100644
  #include <sys/hakios.log.h>
  #include <sys/hakios.xnu.h>
  
-@@ -298,12 +299,13 @@ SYSCTL_DECL(_kern_hakios);
- #define NPEPS                   6
+@@ -295,15 +296,25 @@ SYSCTL_DECL(_kern_hakios);
+ #define PEP_OUT                 2
+ #define PEP_IN                  3
+ #define PEP_NOTIFY              5
+-#define NPEPS                   6
++#define PEP_DISK_OUT            6               /* EP3: the storage function's, with usb_msc=1 */
++#define PEP_DISK_IN             7
++#define NPEPS                   8
++#define NPEPS_ON                (usb_msc_on() ? NPEPS : 6)
  
  /* memory the controller reaches: one 32 KB block, mapped uncached (see dma_alloc()) */
 -#define DMA_SIZE                (32 * 1024)
 +#define DMA_SIZE                (64 * 1024)
++/* after it, only with usb_msc=1: the two wrappers and the data stage's chunk */
++#define MSC_CBW_OFF             (DMA_SIZE + 0x0000u)       /* a whole packet of room: 512 bytes */
++#define MSC_CSW_OFF             (DMA_SIZE + 0x0400u)
++#define MSC_DATA_OFF            (DMA_SIZE + 0x1000u)
++#define MSC_DATA_SIZE           (64u * 1024u)
++#define DMA_SIZE_MSC            (DMA_SIZE + 0x1000u + MSC_DATA_SIZE)
  #define EVT_OFF                 0x0000u
  #define EVT_SIZE                4096u
  #define TRB_OFF(slot)           (0x1000u + (slot) * 64u)       /* one TRB per cache line */
@@ -877,25 +890,75 @@ index 04fec0dd..a3cf2b6a 100644
  #define IN_OFF                  0x4000u
  #define IN_CHUNK                16384u
  
-@@ -632,7 +634,7 @@ apply(const struct usbacm_reply *r)
+@@ -389,6 +400,7 @@ SYSCTL_NODE(_kern_hakios, OID_AUTO, usb, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the US
+ SYSCTL_STRING(_kern_hakios_usb, OID_AUTO, state, CTLFLAG_RD | CTLFLAG_LOCKED, usb_state, 0, "off, phy, core, waiting, default, address, configured");
+ SYSCTL_QUAD(_kern_hakios_usb, OID_AUTO, bytes_in, CTLFLAG_RD | CTLFLAG_LOCKED, &n_in, "log bytes the host has taken");
+ SYSCTL_QUAD(_kern_hakios_usb, OID_AUTO, bytes_out, CTLFLAG_RD | CTLFLAG_LOCKED, &n_out, "bytes the host has sent");
++SYSCTL_QUAD(_kern_hakios_usb, OID_AUTO, clears, CTLFLAG_RD | CTLFLAG_LOCKED, &n_clear_busy, "transfers the host broke off (a failed transaction)");
+ SYSCTL_QUAD(_kern_hakios_usb, OID_AUTO, resets, CTLFLAG_RD | CTLFLAG_LOCKED, &n_resets, "bus resets");
+ SYSCTL_UINT(_kern_hakios_usb, OID_AUTO, dropped, CTLFLAG_RD | CTLFLAG_LOCKED, &ring_dropped, 0, "log bytes dropped: the host did not read fast enough");
+ SYSCTL_QUAD(_kern_hakios_usb, OID_AUTO, restarts, CTLFLAG_RD | CTLFLAG_LOCKED, &n_restarts, "the link restarted: a replug, or a host that got no answer");
+@@ -611,7 +623,8 @@ apply(const struct usbacm_reply *r)
+ 		}
+ 	}
+ 	if (r->effects & (USBACM_EFF_HALT | USBACM_EFF_CLEAR_HALT)) {
+-		int p = r->ep == USBACM_EP_OUT ? PEP_OUT : r->ep == USBACM_EP_IN ? PEP_IN : PEP_NOTIFY;
++		int p = r->ep == USBACM_EP_OUT ? PEP_OUT : r->ep == USBACM_EP_IN ? PEP_IN :
++		    r->ep == USBACM_EP_DISK_OUT ? PEP_DISK_OUT : r->ep == USBACM_EP_DISK_IN ? PEP_DISK_IN : PEP_NOTIFY;
+ 
+ 		if (r->effects & USBACM_EFF_HALT) {
+ 			end_xfer(p);
+@@ -624,15 +637,23 @@ apply(const struct usbacm_reply *r)
+ 			 * nothing again until the next configuration: the log stops with the phone still up (the suspect of phone 1's
+ 			 * silent consoles of 12 Dec, right after a shot). What the transfer held is lost, and said so.
+ 			 */
++			uint32_t in_again = 0;
++
+ 			if (pep[p].active) {
+ 				n_clear_busy++;
+-				say("usb: the host clears ep %u's halt with a transfer on it (%u bytes; %llu times): ended first\n", p,
++				if (p == PEP_IN && steps >= 5 && pep[p].len <= 512 && (trb_of(p)->ctrl & TRB_CTRL_HWO)) {   /* one packet: all of it or nothing */
++					in_again = pep[p].len;  /* the controller still has it: the host has not */
++				}
++				if (n_clear_busy <= 8) say("usb: the host clears ep %u's halt with a transfer on it (%u bytes; %llu times): ended first\n", p,
+ 				    pep[p].len, n_clear_busy);
+ 				end_xfer(p);
  			}
  			(void)depcmd(p, CMD_CLEARSTALL, 0, 0, 0, NULL);
++			if (in_again != 0) {
++				(void)start_xfer(PEP_IN, dma_pa + IN_OFF, in_again, TRBCTL_NORMAL);
++			}
  			if (p == PEP_OUT && steps >= 5 && !pep[PEP_OUT].active) {
 -				(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, 512, TRBCTL_NORMAL);
 +				(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, OUT_CHUNK, TRBCTL_NORMAL);
  			}
  		}
  	}
-@@ -759,7 +761,7 @@ bulk_up(void)
+@@ -738,9 +759,12 @@ ep0_notready(int p, uint32_t status)
+ 
+ /* Bulk endpoints. */
+ 
++#include "hakios.usb_msc_fn.h"
++
+ static void
+ bulk_down(void)
+ {
++	usb_msc_down();
+ 	end_xfer(PEP_OUT);
+ 	end_xfer(PEP_IN);
+ 	end_xfer(PEP_NOTIFY);
+@@ -758,8 +782,9 @@ bulk_up(void)
+ 		return;
  	}
  	wr(DALEPENA, rd(DALEPENA) | (1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_NOTIFY));
++	usb_msc_up();
  	if (steps >= 5) {
 -		(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, mps, TRBCTL_NORMAL);
 +		(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, OUT_CHUNK, TRBCTL_NORMAL);
  		pump_in();
  	}
  }
-@@ -769,6 +771,9 @@ bulk_up(void)
+@@ -769,6 +794,9 @@ bulk_up(void)
   * the header line, the pixels (as many whole pixels as fit in a transfer), "END". The log that comes meanwhile waits
   * in the ring (1 MB; a shot at N=4 is 0.8 MB and takes some 0.1 s at high speed) and goes out after END.
   */
@@ -905,7 +968,7 @@ index 04fec0dd..a3cf2b6a 100644
  static uint32_t
  shot_fill(void)
  {
-@@ -800,13 +805,20 @@ shot_fill(void)
+@@ -800,13 +828,20 @@ shot_fill(void)
  		shot.phase = SHOT_PIXELS;
  		shot.x = shot.y = 0;
  		shot.start = mach_absolute_time();
@@ -927,7 +990,7 @@ index 04fec0dd..a3cf2b6a 100644
  		memcpy((void *)(uintptr_t)out, (const void *)(shot.base + shot.sent), take);
  		shot.sent += take;
  		if (shot.sent < total) {
-@@ -819,7 +831,9 @@ shot_fill(void)
+@@ -819,7 +854,9 @@ shot_fill(void)
  		}
  	}
  	if (shot.phase == SHOT_PIXELS) {
@@ -938,7 +1001,7 @@ index 04fec0dd..a3cf2b6a 100644
  			const volatile uint32_t *row = (const volatile uint32_t *)(shot.base +
  			    (size_t)(shot.y * shot.n + shot.n / 2) * shot.rowbytes);
  			uint32_t px = row[shot.x * shot.n + shot.n / 2];      /* B G R A in memory */
-@@ -909,7 +923,14 @@ shot_begin(const char *arg)
+@@ -909,7 +946,14 @@ shot_begin(const char *arg)
  	if (n == 0) {
  		n = 4;
  	}
@@ -954,7 +1017,7 @@ index 04fec0dd..a3cf2b6a 100644
  		con("usb: shot failed: N is a number from 1 to 16 (shot 4: a quarter of the panel's width and height)\n");
  		return;
  	}
-@@ -926,7 +947,13 @@ shot_begin(const char *arg)
+@@ -926,7 +970,13 @@ shot_begin(const char *arg)
  		con("usb: shot failed: no 32-bit panel framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height, vinfo.v_depth);
  		return;
  	}
@@ -969,7 +1032,7 @@ index 04fec0dd..a3cf2b6a 100644
  		con("usb: shot failed: a picture of %ux%u, smaller than every %uth pixel\n", width, height, n);
  		return;
  	}
-@@ -941,7 +968,15 @@ shot_begin(const char *arg)
+@@ -941,7 +991,15 @@ shot_begin(const char *arg)
  	shot.rgb = false;
  	shot.n = n;
  	shot.w = width / n;
@@ -986,7 +1049,7 @@ index 04fec0dd..a3cf2b6a 100644
  	shot.rowbytes = rowbytes;
  	shot.base = base;
  	shot.sent = 0;
-@@ -983,7 +1018,8 @@ hakios_usb_picture(uintptr_t rgb, uint32_t width, uint32_t height, const char *w
+@@ -983,7 +1041,8 @@ hakios_usb_picture(uintptr_t rgb, uint32_t width, uint32_t height, const char *w
  	shot.w = width;
  	shot.h = height;
  	shot.rowbytes = width * 3;
@@ -996,7 +1059,7 @@ index 04fec0dd..a3cf2b6a 100644
  	shot.sent = 0;
  	con("usb: camshot: %s, %ux%u RGB, %u bytes, after this line\n", what, width, height, width * height * 3);
  	shot.mark = os_atomic_load(&ring_head, acquire);
-@@ -1061,6 +1097,116 @@ camshot_begin(const char *arg)
+@@ -1061,6 +1120,116 @@ camshot_begin(const char *arg)
  	    pattern ? "the test pattern" : "the sensor", n);
  }
  
@@ -1113,7 +1176,7 @@ index 04fec0dd..a3cf2b6a 100644
  static void
  pump_in(void)
  {
-@@ -1101,6 +1247,14 @@ pump_in(void)
+@@ -1101,6 +1270,14 @@ pump_in(void)
  		}
  		return;
  	}
@@ -1128,7 +1191,7 @@ index 04fec0dd..a3cf2b6a 100644
  	lost = os_atomic_xchg(&ring_dropped, 0, relaxed);
  	if (lost != 0) {
  		n = (uint32_t)snprintf((char *)(uintptr_t)(dma + IN_OFF), 64, "\r\n[usb: %u bytes of the log lost]\r\n", lost);
-@@ -1131,16 +1285,22 @@ bulk_complete(int p)
+@@ -1131,16 +1308,22 @@ bulk_complete(int p)
  
  	if (p == PEP_IN) {
  		n_in += done;
@@ -1154,7 +1217,25 @@ index 04fec0dd..a3cf2b6a 100644
  		}
  	}
  }
-@@ -1347,7 +1507,7 @@ static bool
+@@ -1171,7 +1354,7 @@ on_reset(void)
+ 		say("usb: bus reset %llu\n", n_resets);
+ 	}
+ 	bulk_down();
+-	for (int p = 2; p < NPEPS; p++) {
++	for (int p = 2; p < NPEPS_ON; p++) {
+ 		if (p != 4) {
+ 			(void)depcmd(p, CMD_CLEARSTALL, 0, 0, 0, NULL);
+ 		}
+@@ -1221,6 +1404,8 @@ events(void)
+ 				pep[p].active = false;
+ 				if (p <= 1) {
+ 					ep0_complete(p);
++				} else if (p >= PEP_DISK_OUT) {
++					usb_msc_complete(p);
+ 				} else {
+ 					bulk_complete(p);
+ 				}
+@@ -1347,7 +1532,7 @@ static bool
  devsh_enabled(void)
  {
  	if (devsh_on < 0) {
@@ -1163,7 +1244,7 @@ index 04fec0dd..a3cf2b6a 100644
  
  		(void)PE_parse_boot_argn("devsh", &v, sizeof(v));
  		devsh_on = v != 0;
-@@ -1667,7 +1827,12 @@ console(char *line)
+@@ -1667,7 +1852,12 @@ console(char *line)
  			arg++;
  		}
  	}
@@ -1177,7 +1258,7 @@ index 04fec0dd..a3cf2b6a 100644
  	if (strcmp(line, "help") == 0) {
  		con("usb: help, stat, uptime, sysctl NAME, sysctl NAME=N, bl (the panel's brightness), bl N (set it, 0-255), "
  		    "log (the kernel's log again from its start), shot [N] (the panel's picture, binary: tools/usb-shot.py), "
-@@ -1771,6 +1936,8 @@ console(char *line)
+@@ -1771,6 +1961,8 @@ console(char *line)
  static void
  end_the_run(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
  {
@@ -1186,7 +1267,60 @@ index 04fec0dd..a3cf2b6a 100644
  	hakios_var_save_on_return();
  	hakios_adreno_stop();
  	hakios_wifi_stop();
-@@ -2163,6 +2330,15 @@ link_watch(void)
+@@ -1837,21 +2029,22 @@ stop_controller(void)
+ static int
+ dma_alloc(void)
+ {
++	const uint32_t size = usb_msc_on() ? DMA_SIZE_MSC : DMA_SIZE;
+ 	vm_offset_t va = 0;
+ 	/* Any address: the 9810's DWC3 takes 64-bit TRB and event-buffer pointers, and RAM sits above 4 GB
+ 	 * (0x880000000 seen on the S9). */
+ 
+-	if (kmem_alloc_contig(kernel_map, &va, round_page(DMA_SIZE), PAGE_MASK, 0, 0,
++	if (kmem_alloc_contig(kernel_map, &va, round_page(size), PAGE_MASK, 0, 0,
+ 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		return ENOMEM;
+ 	}
+-	FlushPoC_DcacheRegion(va, round_page(DMA_SIZE));
++	FlushPoC_DcacheRegion(va, round_page(size));
+ 	dma_pa = kvtophys(va);
+-	dma = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)dma_pa, round_page(DMA_SIZE), VM_WIMG_WCOMB);
++	dma = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)dma_pa, round_page(size), VM_WIMG_WCOMB);
+ 	if (dma == NULL) {
+ 		return ENOMEM;
+ 	}
+-	for (uint32_t i = 0; i < DMA_SIZE; i += 4) {
++	for (uint32_t i = 0; i < size; i += 4) {
+ 		*(volatile uint32_t *)(dma + i) = 0;
+ 	}
+ 	return 0;
+@@ -1915,7 +2108,7 @@ core_init(void)
+ 	if (depcmd(0, CMD_DEPSTARTCFG, 0, 0, 0, NULL) != 0) {
+ 		return EIO;
+ 	}
+-	for (int p = 0; p < NPEPS; p++) {
++	for (int p = 0; p < NPEPS_ON; p++) {
+ 		if (depcmd(p, CMD_SETTRANSFRESOURCE, DEPXFERCFG_NUM_XFER_RES(1), 0, 0, NULL) != 0) {
+ 			return EIO;
+ 		}
+@@ -1925,6 +2118,7 @@ core_init(void)
+ 	}
+ 	wr(DALEPENA, 3);
+ 	usbacm_init(&acm);
++	acm.msc = usb_msc_on();
+ 	ep0_setup_start();
+ 	if (ep0_state != EP0_SETUP) {
+ 		return EIO;
+@@ -2033,7 +2227,7 @@ link_down(void)
+ {
+ 	int phase = os_atomic_load(&shot.phase, acquire);
+ 
+-	for (int p = 0; p < NPEPS; p++) {
++	for (int p = 0; p < NPEPS_ON; p++) {
+ 		if (p != 4) {
+ 			end_xfer(p);
+ 		}
+@@ -2163,6 +2357,15 @@ link_watch(void)
  		}
  		return;
  	}
@@ -1202,6 +1336,15 @@ index 04fec0dd..a3cf2b6a 100644
  	if (watch_storms && (resets_no_setup >= STORM_NO_SETUP || resets_no_config >= STORM_NO_CONFIG) && now >= restart_after) {
  		(void)link_restart(resets_no_setup >= STORM_NO_SETUP ? "bus resets, no SETUP" : "bus resets, no configuration");
  		return;
+@@ -2202,6 +2405,8 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ 	if (!link_stopped) {
+ 		events();
+ 		pump_in();
++		usb_msc_pump();
++		usb_msc_watch();
+ 	}
+ 	if (!connected && !link_stopped && glue->phy_state != NULL) {
+ 		uint64_t now = mach_absolute_time(), ns;
 diff --git a/drivers/wifi/brcmfmac/hakios.brcmfmac.c b/drivers/wifi/brcmfmac/hakios.brcmfmac.c
 index 4a29f263..def7e6a8 100644
 --- a/drivers/wifi/brcmfmac/hakios.brcmfmac.c
@@ -4010,10 +4153,10 @@ index 00000000..38057478
 +    print(', '+str(len(data))+'},')
 +print('};')
 diff --git a/profiles/ios-27.copy b/profiles/ios-27.copy
-index 5ba4391c..b02bad00 100644
+index 5ba4391c..d0022019 100644
 --- a/profiles/ios-27.copy
 +++ b/profiles/ios-27.copy
-@@ -74,6 +74,8 @@ drivers/display/sweetfb/hakios.sweetfb_dpp_retry.h iokit/Kernel/arm/hakios.sweet
+@@ -74,9 +74,13 @@ drivers/display/sweetfb/hakios.sweetfb_dpp_retry.h iokit/Kernel/arm/hakios.sweet
  drivers/display/sweetfb/hakios.sweetbl_policy.h iokit/Kernel/arm/hakios.sweetbl_policy.h
  drivers/display/sweetsurf/hakios.sweetsurf_format.h iokit/Kernel/arm/hakios.sweetsurf_format.h
  drivers/display/sweetsurf/hakios.sweetsurf_attach.h iokit/Kernel/arm/hakios.sweetsurf_attach.h
@@ -4022,6 +4165,11 @@ index 5ba4391c..b02bad00 100644
  drivers/gpu/mali/hakios.starlte_gpu_irq.h bsd/dev/hakios.starlte_gpu_irq.h
  drivers/usb/hakios.exynos_usb.c bsd/dev/hakios.exynos_usb.c
  drivers/usb/hakios.usb_acm.h bsd/dev/hakios.usb_acm.h
++drivers/usb/hakios.usb_msc.h bsd/dev/hakios.usb_msc.h
++drivers/usb/hakios.usb_msc_fn.h bsd/dev/hakios.usb_msc_fn.h
+ drivers/usb/hakios.usb_glue.h bsd/dev/hakios.usb_glue.h
+ socs/exynos9810/include/hakios.exynos9810_soc.h bsd/sys/hakios.exynos9810_soc.h
+ drivers/usb/hakios.dwc3.c bsd/dev/hakios.dwc3.c
 diff --git a/tools/ios27/adt-extra-ram.py b/tools/ios27/adt-extra-ram.py
 index 1caf1862..465cd334 100755
 --- a/tools/ios27/adt-extra-ram.py

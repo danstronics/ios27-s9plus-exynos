@@ -72,3 +72,13 @@
 - Gestures on this build, mean time per frame: Control Centre opens at 16.7 ms and closes at 16.7, the shade opens at 19.3 (one pause of about 45 ms when the real one is drawn for the first time) and closes at 16.8, apps open at 18.7 and close at 16.7.
 - The app test ran nine rounds on the kernel before the last one, and nine more on the last one. No app crashed and no process restarted.
 - The kernel compiles from these patches and the public sources. That exact build was not installed on the phone, and the changed `99-zs9plus.sh` step was not run on a whole root: its libraries were built, and its change to the list of services was made and undone on a copy.
+
+## Added on 2 January 2027, afternoon
+
+- **Apps also open at once from Search, folders and links.** From Search and links, the app's last picture was on screen 8 to 13 ms after the request; before, the first movement came about 200 ms after the tap for a running app and about 1.5 s for one that was not. When one app opens another, the new one slides in from the right. Opening from a notification was not tested.
+- **Files over USB.** The phone asks what the cable is for. After "Transfer files" a Windows PC saw a 512 MB disk; 60 MB copied to it in 7 s and arrived with the same checksum, in the Files app's HAKIOS folder. An IPA copied to the disk was offered for installation, installed, and later deleted with Remove App. Ejecting the disk in Windows and pulling the cable during a copy were not tested. The disk is in RAM only while the phone is on.
+  - `/private/var/db/usbdrop.mode` holding `off` never asks, and `always` gives the disk without asking. The boot argument `usb_msc=1` turns the whole function on; without it the port is a serial port only.
+  - If a computer does not accept the phone with the disk, the phone goes back to the plain serial port after two minutes. This was not seen to happen on the final build.
+- **The USB cable no longer loses data.** The phone's USB transmitter kept the weak settings the bootloader leaves. Linux takes stronger ones from the device tree, and the kernel now uses those. Before, about 1.6 transfers a second failed, and long copies stopped with bus resets. After, none failed in the minutes of use that were checked (`kern.hakios.usb.clears`).
+- iOS 27.2 no longer answers the install calls that Scion's `unixnu-appinst` made. It now uses InstallCoordination.
+- The app test ran nine rounds on this kernel. No app crashed. The kernel and the libraries also compile from these patches on a clean tree; that exact build was not installed.

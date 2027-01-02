@@ -6,6 +6,8 @@ Based on:
 - Scion kernel, https://github.com/Scion-Project/scion-kernel, commit 5a71d08647b47ae160189fb4e99faa44806682f5
 - Scion's XNU branch, https://github.com/Scion-Project/xnu, commit 1d68d4d47249369fdaaae949750a8960d7f9471d
 - UniXNU, https://github.com/UniXNU: the idea of not emptying the instruction cache for every new page of code; the code here is written anew
+- baxino/scion-kernel, https://github.com/baxino/scion-kernel, branch s9-full, commit 0d7e78da5328676e111fc06b570e27dd9008663c: the USB mass
+  storage function (hakios.usb_msc*) and usbdropd (tools/ios27/s9plus/usbdrop), MIT-0, changed here for iOS 27
 - Apple's XNU (APSL-2.0), HakiOS, Mesa, Linux's brcmfmac and FreeBSD's LinuxKPI, under the notices those projects carry
 
 Patches follow the licence of the files they change: APSL-2.0 (LICENSE.APSL) for the kernel and drivers, and the licence stated by

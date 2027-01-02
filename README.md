@@ -20,7 +20,8 @@ Tested on one phone, with builds up to 2 January 2027.
 | Sound, microphone | Work |
 | Camera | Photos work. Video records at 720p, H.264, through the phone's hardware encoder |
 | Video playback | Hardware decoding, used by YouTube in Safari |
-| Apps | 47 Apple apps opened one by one. IPA files install |
+| Apps | 47 Apple apps opened one by one. IPA files install, and Remove App deletes them |
+| Files over USB | The phone asks "Charge only" or "Transfer files". With the second, a computer sees a 512 MB disk. An IPA copied to it can be installed |
 | App Store | The catalogue loads. Signing in and downloading are not tested |
 | Bluetooth | Turns on and off, and finds devices. Pairing and audio are not tested |
 | Charging | Works, about 1400 mA input |
@@ -51,7 +52,7 @@ Opening Control Centre takes 16.7 ms per frame. 13% of its frames were slow with
 - Photos has a few pauses of 70 to 100 ms.
 - Weather is the slowest app. One CPU core is busy the whole time it scrolls.
 - Control Centre pulled down quickly starts about 0.14 s after the finger touches (it was 0.24 s).
-- Apps, the notification shade and the keyboard start to move at once. iOS needs 0.3 to 0.8 s of CPU time before its own animation starts on this phone, so the last picture of the app, shade or keyboard moves first, and the real one takes its place when it is ready. The keyboard part is not active in Safari and Photos. None of it is active in landscape for the shade and apps.
+- Apps, the notification shade and the keyboard start to move at once. iOS needs 0.3 to 0.8 s of CPU time before its own animation starts on this phone, so the last picture of the app, shade or keyboard moves first, and the real one takes its place when it is ready. The keyboard part is not active in Safari and Photos. The shade and app parts are not active in landscape.
 - When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
 
 ## looksmgr
@@ -87,4 +88,4 @@ An app on the Home screen with:
 
 The flat look of the Home screen follows findings from the **noglass** tweak by meowfox ([jinsb.meowfox.net](https://jinsb.meowfox.net)). The code here is written anew.
 
-Most of this port is the work of the Scion project, HakiOS, Apple's open-source XNU and Mesa. See [NOTICE](NOTICE) and [LICENSE](LICENSE). This is an independent project, not affiliated with Apple or Samsung.
+Most of this port is the work of the Scion project, HakiOS, Apple's open-source XNU and Mesa. The USB disk and its service come from [baxino/scion-kernel](https://github.com/baxino/scion-kernel). See [NOTICE](NOTICE) and [LICENSE](LICENSE). This is an independent project, not affiliated with Apple or Samsung.
