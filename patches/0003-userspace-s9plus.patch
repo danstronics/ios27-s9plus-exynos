@@ -4861,10 +4861,10 @@ index 00000000..8c2b84ce
 +__attribute__((used, section("__DATA,__interpose"))) static struct { P a, b; } I[] = { { (P)mine, (P)pthread_create } };
 diff --git a/tools/ios27/s9plus/kb.m b/tools/ios27/s9plus/kb.m
 new file mode 100644
-index 00000000..a8ad53a8
+index 00000000..c66de508
 --- /dev/null
 +++ b/tools/ios27/s9plus/kb.m
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,150 @@
 +// kb.dylib: the keyboard of every app, quicker to come up. Its paddings (iPhone model, safe area, mode) are asked for dozens of times per layout and each time the keyboard's window is looked for from scratch: a fifth of the time to open it.
 +// Kept for the keyboard, window, size, safe area and orientation they were worked out for, and for no longer than one turn of the run loop.
 +#import <UIKit/UIKit.h>
@@ -4932,24 +4932,43 @@ index 00000000..a8ad53a8
 +	if(d.length<sizeof(Head))return 0;Head h;memcpy(&h,d.bytes,sizeof h);if(h.magic!=0x6b627031||h.w>4000||h.h>4000||h.row<h.w*4||d.length<sizeof h+(size_t)h.row*h.h)return 0;
 +	CGDataProviderRef p=CGDataProviderCreateWithData((void*)CFBridgingRetain(d),(char*)d.bytes+sizeof h,(size_t)h.row*h.h,unmap);CGColorSpaceRef c=CGColorSpaceCreateDeviceRGB();
 +	CGImageRef i=CGImageCreate(h.w,h.h,8,32,h.row,c,kCGImageAlphaNoneSkipFirst|kCGBitmapByteOrder32Little,p,0,false,kCGRenderingIntentDefault);CGColorSpaceRelease(c);CGDataProviderRelease(p);*z=lz=(CGSize){h.w/h.scale,h.h/h.scale};if(i){CGImageRelease(last);last=CGImageRetain(i);ln=n;}return i;}
-+/* a finger on the picture does not reach what is under it */
++/* A finger on the picture does not reach what is under it. Keys touched there are remembered and typed, in order, when the real keyboard stands: letters, signs, space and delete. */
++static CGPoint E[64];static volatile unsigned ne,nt;
++#include <sys/sysctl.h>
++#include <pthread.h>
++static uint64_t finger(void){static int mib[4];static size_t ml;if(!ml){ml=4;if(sysctlnametomib("kern.hakios.finger",mib,&ml)){ml=0;return 0;}}uint64_t v=0;size_t n=sizeof v;return sysctl(mib,(u_int)ml,&v,&n,0,0)?0:v;}
++static void type(void){
++	if(ne==nt||!up)return;id impl=((id(*)(id,SEL))objc_msgSend)(objc_getClass("UIKeyboardImpl"),sel_registerName("activeInstance"));UIView *lay=[impl respondsToSelector:sel_registerName("_layout")]?OB(impl,"_layout"):nil;SEL ht=sel_registerName("keyHitTestClosestToPoint:");
++	unsigned n=ne,i=nt;nt=n;if(![lay respondsToSelector:ht]||!lay.window){LG("no keys to type on: %s",lay?object_getClassName(lay):"nothing");return;}
++	for(;i<n;i++){CGPoint q=[lay convertPoint:E[i] fromView:nil];id k=((id(*)(id,SEL,CGPoint))objc_msgSend)(lay,ht,q);NSString *r=[k respondsToSelector:sel_registerName("representedString")]?OB(k,"representedString"):nil,*nm=[k respondsToSelector:sel_registerName("name")]?OB(k,"name"):@"";LG("early key %s",nm.UTF8String);
++		if([nm rangeOfString:@"Delete"].length){((void(*)(id,SEL))objc_msgSend)(impl,sel_registerName("deleteBackward"));continue;}
++		BOOL skip=NO;for(NSString *x in @[@"Return",@"Shift",@"International",@"Dictation",@"More",@"Dismiss"])if([nm rangeOfString:x].length)skip=YES;if(skip)continue;
++		if([nm rangeOfString:@"Space"].length)r=@" ";if(![r isKindOfClass:NSString.class]||!r.length||r.length>2)continue;if(![r isEqual:@" "])r=yes(impl,"isShifted")?r.uppercaseString:r.lowercaseString;
++		((void(*)(id,SEL,id))objc_msgSend)(impl,sel_registerName("addInputString:"),r);}
++}
 +@interface S9KeyboardPicture:UIWindow @end
 +@implementation S9KeyboardPicture
 +-(UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e{return pl&&CGRectContainsPoint(pl.frame,p)?self:nil;}
 +-(BOOL)canBecomeKeyWindow{return NO;}
 +-(BOOL)_canAffectStatusBarAppearance{return NO;}
 +@end
-+static void drop(const char *why){if(!pl)return;LG("picture away: %s",why);pg++;[pl removeFromSuperlayer];pl=nil;pw.hidden=YES;pw=nil;}
++static void drop(const char *why){if(!pl)return;LG("picture away: %s",why);[pl removeFromSuperlayer];pl=nil;[CATransaction flush];pg++;@try{type();}@catch(NSException *e){LG("%s",e.reason.UTF8String);}}
++static void ready(UIWindowScene *sc){if(!sc||pw.windowScene==sc)return;pw=[[S9KeyboardPicture alloc]initWithWindowScene:sc];pw.backgroundColor=nil;pw.windowLevel=UIWindowLevelAlert-1;pw.hidden=NO;LG("window ready");}
++typedef struct{CALayer *l,*on;CAAnimation *a;CGFloat top;CGSize b;unsigned g;}Job;
++static void *show(void *v){@autoreleasepool{Job *j=v;CALayer *l=j->l,*on=j->on;CAAnimation *a=j->a;CGSize b=j->b;double top=j->top;unsigned g=j->g;j->l=nil;j->on=nil;j->a=nil;free(j);uint64_t f=finger();BOOL was=f>>31&1;
++	[CATransaction begin];[CATransaction setDisableActions:YES];if(g==pg){[on addSublayer:l];[l addAnimation:a forKey:@"y"];}[CATransaction commit];[CATransaction flush];LG("picture up, finger %d",f!=0);
++	while(f&&g==pg&&b.height>b.width){usleep(4000);f=finger();BOOL d=f>>31&1;if(d&&!was&&ne<64){CGPoint p={(f>>16&0x7fff)*b.width/1440,(f&0xffff)*b.height/2960};if(p.y>=top){E[ne]=p;ne++;LG("touched early at %.0f,%.0f",p.x,p.y);}}was=d;}
++	}return 0;}
++
 +static BOOL raise_(UIResponder *r){
 +	if(up||pl||!r||![r conformsToProtocol:@protocol(UIKeyInput)]||r.inputView||![r respondsToSelector:@selector(keyboardType)]||yes(KB,"isInHardwareKeyboardMode"))return NO;
 +	UIWindow *w=[r isKindOfClass:UIView.class]?((UIView*)r).window:nil;UIWindowScene *sc=w.windowScene;if(!sc||sc.activationState==UISceneActivationStateBackground)return NO;
 +	want=name(r,w);CGSize z={0,0};CGImageRef i=image(want,&z);if(!i){LG("no picture %s",want.UTF8String);return NO;}LG("image");
 +	CGSize b=w.screen.bounds.size;if(fabs(b.width-z.width)>1||fabs(w.bounds.size.height-b.height)>1){CGImageRelease(i);return NO;}
-+	pw=[[S9KeyboardPicture alloc]initWithWindowScene:sc];pw.backgroundColor=nil;pw.windowLevel=UIWindowLevelAlert-1;
-+	pl=[CALayer layer];[CATransaction begin];[CATransaction setDisableActions:YES];pl.contents=(__bridge id)i;CGImageRelease(i);pl.contentsScale=w.screen.scale;pl.bounds=(CGRect){0,0,z};pl.position=(CGPoint){b.width/2,b.height-z.height/2};[pw.layer addSublayer:pl];pw.hidden=NO;
-+	CASpringAnimation *a=[CASpringAnimation animationWithKeyPath:@"position.y"];a.fromValue=@(b.height+z.height/2);a.toValue=@(pl.position.y);double f=2*M_PI/.3;a.mass=1;a.stiffness=f*f;a.damping=2*f;a.duration=a.settlingDuration;[pl addAnimation:a forKey:@"y"];
-+	[CATransaction commit];[CATransaction flush];unsigned g=++pg;
-+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==pg)drop("time");});LG("picture up");return YES;}
++	ready(sc);pl=[CALayer layer];[CATransaction begin];[CATransaction setDisableActions:YES];pl.contents=(__bridge id)i;CGImageRelease(i);pl.contentsScale=w.screen.scale;pl.bounds=(CGRect){0,0,z};pl.position=(CGPoint){b.width/2,b.height-z.height/2};
++	CASpringAnimation *a=[CASpringAnimation animationWithKeyPath:@"position.y"];a.fromValue=@(b.height+z.height/2);a.toValue=@(pl.position.y);double f=2*M_PI/.3;a.mass=1;a.stiffness=f*f;a.damping=2*f;a.duration=a.settlingDuration;[CATransaction commit];
++	unsigned g=++pg;ne=nt=0;Job *j=calloc(1,sizeof *j);j->l=pl;j->on=pw.layer;j->a=a;j->b=b;j->top=b.height-z.height;j->g=g;pthread_t th;pthread_attr_t at;pthread_attr_init(&at);pthread_attr_set_qos_class_np(&at,QOS_CLASS_USER_INTERACTIVE,0);pthread_create(&th,&at,show,j);pthread_attr_destroy(&at);pthread_detach(th);
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==pg)drop("time");});return YES;}
 +static void *o_rl;static void n_rl(id s,SEL c,id r,BOOL f,BOOL b){LG("reload for %s, becoming %d",r?object_getClassName(r):"nothing",b);if(b&&r)@try{raise_(r);}@catch(NSException *e){LG("%s",e.reason.UTF8String);}((void(*)(id,SEL,id,BOOL,BOOL))o_rl)(s,c,r,f,b);LG("reloaded");}
 +static void (*o_si)(id,SEL,id,id);static void n_si(id s,SEL c,id v,id a){if(pl){id k=objc_getClass("UIInputViewAnimationStyle");id x=[k respondsToSelector:sel_registerName("animationStyleImmediate")]?OB(k,"animationStyleImmediate"):nil;if(x)a=x;}LG("set input views, %s",a?[a description].UTF8String:"-");o_si(s,c,v,a);LG("set");}
 +static UIView *host(UIView *v){if(object_getClass(v)==objc_getClass("UIInputSetHostView"))return v;for(UIView *x in v.subviews){UIView *h=host(x);if(h)return h;}return nil;}
@@ -4970,9 +4989,11 @@ index 00000000..a8ad53a8
 +	Class k=objc_getClass("UIKeyboardSceneDelegate");Method a=class_getInstanceMethod(k,sel_registerName("_reloadInputViewsForResponder:force:fromBecomeFirstResponder:")),b=class_getInstanceMethod(k,sel_registerName("setKeyWindowSceneInputViews:animationStyle:"));if(!a||!b){LG("methods %p %p",a,b);return;}
 +	LG("%s | %s",method_getTypeEncoding(a),method_getTypeEncoding(b));o_rl=(void*)method_setImplementation(a,(IMP)n_rl);o_si=(void*)method_setImplementation(b,(IMP)n_si);
 +	NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
++	[nc addObserverForName:UISceneDidActivateNotification object:nil queue:nil usingBlock:^(NSNotification *n){if([n.object isKindOfClass:UIWindowScene.class])dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.8*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
++		UIWindowScene *sc=n.object;if(sc.activationState==UISceneActivationStateForegroundActive&&[sc.session.role isEqual:UIWindowSceneSessionRoleApplication])ready(sc);});}];
 +	[nc addObserverForName:UIKeyboardWillShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=YES;LG("will show");}];
-+	[nc addObserverForName:UIKeyboardDidShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=YES;LG("did show");unsigned g=pg;NSString *m=want;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.12*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==pg)drop("the real one");if(up&&m&&m==want){keep(m);}});}];
-+	[nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;drop("hiding");want=nil;}];
++	[nc addObserverForName:UIKeyboardDidShowNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=YES;LG("did show");@try{type();}@catch(NSException *e){LG("%s",e.reason.UTF8String);}unsigned g=pg;NSString *m=want;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.12*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(g==pg)drop("the real one");if(up&&m&&m==want){keep(m);}});}];
++	[nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;nt=ne;drop("hiding");want=nil;}];
 +	[nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n){up=NO;drop("background");}];
 +}
 +__attribute__((constructor)) static void start(void){

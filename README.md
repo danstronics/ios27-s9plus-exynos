@@ -60,7 +60,7 @@ Opening Control Centre takes 16.7 ms per frame. 13% of its frames were slow with
 An app on the Home screen with:
 
 - **Resolution:** Low (828 × 1702) or High (1170 × 2406). Changing it needs a restart.
-- **Fast Look:** on by default. It turns Liquid Glass off in the whole system and gives the Home screen and Control Centre flat tints over one shared blur. Photos, Maps, App Store and Safari keep the glass, because they crash or lose parts of the screen without it.
+- **Fast Look:** on by default. It turns Liquid Glass off in the whole system and gives the Home screen and Control Centre flat tints over one shared blur. Photos, Maps, App Store, Safari, Search and FaceTime keep the glass, because they crash or lose parts of the screen without it.
 - **Liquid Glass:** Clear, Half or Tinted, when Fast Look is off.
 - **Reduce Transparency** and **Reduce Motion.**
 

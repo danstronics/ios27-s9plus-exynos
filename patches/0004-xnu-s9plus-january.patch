@@ -189,7 +189,7 @@ index 604d137..87bb371 100644
  STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_exec_inject_init);
  
 +/* kern.exec_env: "VARIABLE=VALUE NAME NAME..." : the programs of these names start with the variable */
-+static char sweet_exec_env[256] = "FEATUREFLAGS_ENABLED=SwiftUI/Solarium Photos Maps AppStore MobileSafari";
++static char sweet_exec_env[256] = "FEATUREFLAGS_ENABLED=SwiftUI/Solarium Photos Maps AppStore MobileSafari Spotlight FaceTime InCallService";
 +SYSCTL_STRING(_kern, OID_AUTO, exec_env, CTLFLAG_RW | CTLFLAG_LOCKED, sweet_exec_env,
 +    sizeof(sweet_exec_env), "VARIABLE=VALUE NAME...: programs started with the variable");
 +

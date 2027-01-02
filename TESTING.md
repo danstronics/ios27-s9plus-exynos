@@ -64,7 +64,7 @@
 - **Things move as soon as they are touched.** SpringBoard and the apps need 0.3 to 0.8 s of CPU time before their own animation starts. The window server is a separate process, so it can already move a ready picture in that time.
   - *Opening an app* (`qo.m`): the app's last picture grows out of the icon 4 to 9 ms after the tap is recognised. Before, nothing moved for about 300 ms. It works from the Home screen, the dock and the App Library, not from Search, notifications or links.
   - *Notification shade* (`nq.m`): its last picture follows the finger from the first frame; a small thread reads the finger from the kernel (`kern.hakios.finger`). The real shade replaces it when both are at the same place. Short pulls that go back, quick flicks and pulls over an app were checked frame by frame. The clock in the picture can be a few minutes old for about half a second.
-  - *Keyboard* (`kb.m`): a picture of the same keyboard slides up 7 to 30 ms after the field is tapped, and the real one is ready after about 370 ms instead of 790 to 1030 ms. It is not active in Safari and Photos. Keys touched while only the picture is there are ignored.
+  - *Keyboard* (`kb.m`): a picture of the same keyboard slides up 7 to 30 ms after the field is tapped, and the real one is ready after about 370 ms instead of 790 to 1030 ms. It is not active in Safari and Photos. (Since the afternoon of 2 January, keys touched while only the picture is there are kept and typed.)
   - Turn them off with empty files: `/private/var/db/qo.off`, `nq.off`, `ko.off`.
 - **The apps used most are started asleep after a restart**, one at a time from 40 s on, as long as memory allows. From the tap to the end of SpringBoard's own transition: about 0.6 s for Phone, Safari and Messages when they were started this way, 0.8 to 1.3 s when they were not running. One run each. `/private/var/db/prewarm.off` turns this off.
 - **New pages of code no longer empty the instruction cache of all eight cores**, unless the page held code before. In the first minutes after a start that was 188,207 pages against 361 full clears. The effect on speed was not measured on its own. `kern.hakios.icache_skip=0` turns this off. The idea comes from UniXNU.
@@ -82,3 +82,12 @@
 - **The USB cable no longer loses data.** The phone's USB transmitter kept the weak settings the bootloader leaves. Linux takes stronger ones from the device tree, and the kernel now uses those. Before, about 1.6 transfers a second failed, and long copies stopped with bus resets. After, none failed in the minutes of use that were checked (`kern.hakios.usb.clears`).
 - iOS 27.2 no longer answers the install calls that Scion's `unixnu-appinst` made. It now uses InstallCoordination.
 - The app test ran nine rounds on this kernel. No app crashed. The kernel and the libraries also compile from these patches on a clean tree; that exact build was not installed.
+
+## Added on 2 January 2027, evening
+
+- **Typing can start before the keyboard is ready.** Letters, signs, space and delete touched on the keyboard's picture are kept and typed in order. Five keys at six different delays in Settings' search field: all arrived, one run each. Before, at most one of the five did. In one run the first letter was not a capital.
+- **The keyboard's picture comes up in 1 to 5 ms in Settings too.** It took 310 to 390 ms there, because it waited for the app's own layout. A separate thread now puts it on the screen.
+- **Search and FaceTime are whole again.** With Liquid Glass off, Search had an empty text field and cut off app names, and FaceTime stayed black. Both now keep the glass. The call screen does too, but it was not seen: there is no SIM in the phone. The first opening of FaceTime after a restart was still black after 8 s once; the next four showed its page.
+- 41 Apple apps were opened and photographed with Liquid Glass off. No other app had missing parts on its first page. Several photos were partly covered by a location alert.
+- Running the app test all day made Apple's server refuse the App Store's catalogue for a while (HTTP 429, too many requests).
+- The app test ran nine rounds on this build without a crash. The kernel and libraries compile from these patches.
