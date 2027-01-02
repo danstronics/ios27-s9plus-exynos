@@ -2414,13 +2414,16 @@ index 00000000..bcac9291
 +lowmem=1 mfc=5 sbgl=0 sbmtl=1 ui31=1 sweetfb_lh=1702 wifi_pcie=6 brcmfmac=8 sbshot=0 sta_rejoin=3 sweetwdog=60 stargpu_mv=950 cam_s9=7 cam_s9_rear=1 cam_s9_tele=1 ufsroot=USERDATA sweetsurfdim=16777216 sweetfb_align=1 backlight=1 fb_pacing=1 pd_off=0 mif_dark=0 amp=3 ufsmulti=1 ufswait=1 bank2_mb=4056 sweetpanic=1
 diff --git a/tools/ios27/fullroot/steps.d/99-zs9plus.sh b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
 new file mode 100755
-index 00000000..ea2edd59
+index 00000000..6f7e66d4
 --- /dev/null
 +++ b/tools/ios27/fullroot/steps.d/99-zs9plus.sh
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,100 @@
 +#!/bin/bash
 +# 99-zs9plus.sh ROOT [undo] : what the Galaxy S9+ port adds to the root: its libraries, looksmgr (resolution, Liquid Glass, transparency,
 +# motion) as a built-in application, four channels for the microphone, Bluetooth that can be switched off, and the shared cache's small changes. Runs last.
++# Liquid Glass is off on a new phone (looksmgr's "Fast Look" turns it back on): the system's own feature switch SwiftUI/Solarium for every
++# program, and ng.dylib's flat look for SpringBoard, which draws blank tiles without the switch and so is started with it on.
++#   S9PLUS_NOGLASS=0  a new phone starts with Liquid Glass.
 +#   ENABLE_S9PLUS=0  off.   S9PLUS_SCREEN="828 1702" (default) or "1170 2406": the resolution of the first start.
 +# The kernel of this repository names /usr/lib/s9sb.dylib and /usr/lib/kb.dylib by itself: a root without them does not reach the Home
 +# screen with it. So a failure here always stops the build.
@@ -2430,7 +2433,8 @@ index 00000000..ea2edd59
 +feature_setup 99-zs9plus S9PLUS
 +S9=$FEATURE_SK/tools/ios27/s9plus
 +SIZE=${S9PLUS_SCREEN:-828 1702}
-+LIBS="o o27 v mfc27 enc s9sb kb"
++LIBS="o o27 v mfc27 enc ng s9sb kb"
++NOGLASS=${S9PLUS_NOGLASS:-1}
 +VA=Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio
 +
 +own() { [[ $EUID != 0 ]] || chown -R "$1" "$2"; }
@@ -2454,6 +2458,28 @@ index 00000000..ea2edd59
 +BT=usr/sbin/bluetoothd
 +BT1="$((0x30c54c)) 3f01007124194b7a41000054c0035fd6003140f900001fd6 3f01007124194b7a80050054003140f9000500b400001fd6"
 +BT2="$((0x635754)) 40020035 1f2003d5"
++# glass_env set|unset: SpringBoard's start with the glass switch on, in launchd's list of services
++glass_env() {
++	local f=$R/System/Library/xpc/launchd.plist
++	[[ -f $f ]] || feature_die "no launchd.plist on the root"
++	python3 - "$f" "$1" <<-'E'
++	import plistlib, sys
++	f, how = sys.argv[1:]
++	raw = open(f, 'rb').read(); d = plistlib.loads(raw)
++	job = d['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.SpringBoard.plist']
++	env = job.setdefault('EnvironmentVariables', {})
++	if how == 'set':
++	    env['FEATUREFLAGS_ENABLED'] = 'SwiftUI/Solarium'
++	else:
++	    env.pop('FEATUREFLAGS_ENABLED', None)
++	if not env:
++	    del job['EnvironmentVariables']
++	out = plistlib.dumps(d, fmt=plistlib.FMT_BINARY if raw[:6] == b'bplist' else plistlib.FMT_XML)
++	with open(f, 'r+b') as h:          # in place: owner and mode stay
++	    h.write(out); h.truncate()
++	E
++}
++FLAGS=private/var/preferences/FeatureFlags/Domain
 +swapped() { echo "$1 $3 $2"; }
 +feature_inputs() { feature_have_sdk || feature_die "no Xcode with the iPhoneOS SDK: set DEVELOPER_DIR"; }
 +
@@ -2471,6 +2497,12 @@ index 00000000..ea2edd59
 +	install -d -m 0755 "$R/private/var/db"
 +	echo "$SIZE" > "$R/private/var/db/hakios-screen"; chmod 0644 "$R/private/var/db/hakios-screen"
 +	own 501:501 "$R/private/var/db/hakios-screen"  # looksmgr runs as mobile and writes this file
++	glass_env set
++	install -d -m 0755 "$R/$FLAGS"
++	printf '%s' "$NOGLASS" > "$R/private/var/db/noglass"
++	printf '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Solarium</key><dict><key>Enabled</key><%s/></dict></dict></plist>' \
++		"$([[ $NOGLASS == 1 ]] && echo false || echo true)" > "$R/$FLAGS/SwiftUI.plist"
++	for l in private/var/db/noglass "$FLAGS/SwiftUI.plist"; do chmod 0644 "$R/$l"; own 501:0 "$R/$l"; done   # looksmgr writes both
 +	words $VA $VAW; words $BT $BT1; words $BT $BT2
 +	python3 "$S9/cache-patches.py" "$c"
 +	feature_say "done: screen $SIZE, looksmgr in /Applications"
@@ -2481,7 +2513,8 @@ index 00000000..ea2edd59
 +	words $VA $(swapped $VAW); words $BT $(swapped $BT1); words $BT $(swapped $BT2)
 +	feature_uninject /usr/lib/v.dylib; feature_uninject /usr/lib/o.dylib
 +	for l in $LIBS; do rm -f "$R/usr/lib/$l.dylib"; done
-+	rm -rf "$R/Applications/looksmgr.app" "$R/private/var/db/hakios-screen"
++	glass_env unset
++	rm -rf "$R/Applications/looksmgr.app" "$R/private/var/db/hakios-screen" "$R/private/var/db/noglass" "$R/$FLAGS/SwiftUI.plist"
 +	feature_say "undone (90-sensors.sh and 95-video.sh put their own libraries back when run again)"
 +}
 +feature_main "$@"
@@ -3132,15 +3165,16 @@ index 439d7115..de21c10a 100755
  pull() { # pull PARTITION OUT : copy a partition to the Mac and compare SHA-256
 diff --git a/tools/ios27/s9plus/build.sh b/tools/ios27/s9plus/build.sh
 new file mode 100755
-index 00000000..9ceca29e
+index 00000000..60922aa0
 --- /dev/null
 +++ b/tools/ios27/s9plus/build.sh
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,31 @@
 +#!/bin/bash
 +# tools/ios27/s9plus/build.sh OUT: the S9+'s own libraries and looksmgr, built with the builder's Xcode (DEVELOPER_DIR) into OUT.
 +#   o.dylib     backboardd: the GPU driver's two threads at the compositor's priority; loads o27.dylib
 +#   o27.dylib   backboardd: the orientation from the accelerometer (tools/ios27/sensors/orientation.c)
 +#   v.dylib     videocodecd: shown pictures stay held long enough; loads mfc27.dylib (decoder) and enc.dylib (encoder)
++#   ng.dylib    SpringBoard without Liquid Glass (loaded by s9sb.dylib; acts only while /private/var/db/noglass holds 1)
 +#   s9sb.dylib  SpringBoard; kb.dylib  apps with a keyboard (both inserted by the kernel itself)
 +#   looksmgr.app and looksmgr.ipa
 +set -euo pipefail
@@ -3157,13 +3191,15 @@ index 00000000..9ceca29e
 +# shellcheck disable=SC2086
 +lib s9sb -fobjc-arc -w $APPLE "$H/s9sb.m"
 +# shellcheck disable=SC2086
++lib ng -fobjc-arc -w $APPLE "$H/ng.m"
++# shellcheck disable=SC2086
 +lib kb -fobjc-arc -w $APPLE "$H/kb.m"
 +A=$O/looksmgr.app; rm -rf "$A" "$O/Payload" "$O/looksmgr.ipa"; mkdir -p "$A"
 +cp "$H/looksmgr/Info.plist" "$H"/looksmgr/Icon@*.png "$A/"
 +cc -fobjc-arc -framework UIKit -framework Foundation -o "$A/looksmgr" "$H/looksmgr/main.m"
 +codesign -f -s - --pagesize 4096 --entitlements "$H/looksmgr/ent.plist" "$A" 2>/dev/null
 +mkdir "$O/Payload"; cp -R "$A" "$O/Payload/"; (cd "$O" && COPYFILE_DISABLE=1 zip -qrX looksmgr.ipa Payload); rm -rf "$O/Payload"
-+(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib s9sb.dylib kb.dylib looksmgr.ipa)
++(cd "$O" && shasum -a 256 o.dylib o27.dylib v.dylib mfc27.dylib enc.dylib ng.dylib s9sb.dylib kb.dylib looksmgr.ipa)
 diff --git a/tools/ios27/s9plus/cache-patches.py b/tools/ios27/s9plus/cache-patches.py
 new file mode 100755
 index 00000000..3ad6b350
@@ -3274,10 +3310,10 @@ index 00000000..8c2b84ce
 +__attribute__((used, section("__DATA,__interpose"))) static struct { P a, b; } I[] = { { (P)mine, (P)pthread_create } };
 diff --git a/tools/ios27/s9plus/kb.m b/tools/ios27/s9plus/kb.m
 new file mode 100644
-index 00000000..beb4c066
+index 00000000..797acd4c
 --- /dev/null
 +++ b/tools/ios27/s9plus/kb.m
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,57 @@
 +// kb.dylib: the keyboard of every app, quicker to come up. Its paddings (iPhone model, safe area, mode) are asked for dozens of times per layout and each time the keyboard's window is looked for from scratch: a fifth of the time to open it.
 +// Kept for the keyboard, window, size, safe area and orientation they were worked out for, and for no longer than one turn of the run loop.
 +#import <UIKit/UIKit.h>
@@ -3310,7 +3346,15 @@ index 00000000..beb4c066
 +}
 +static UIEdgeInsets n0(id s,SEL c,NSInteger o,id m){return get(0,s,c,o,m);}
 +static UIEdgeInsets n1(id s,SEL c,NSInteger o,id m){return get(1,s,c,o,m);}
++/* Without glass (feature SwiftUI/Solarium off) the keyboard, drawn by another program, comes with nothing behind it and the page shows through:
++   its placeholder in this app gets a plain colour. */
++#include <dlfcn.h>
++static void (*o_move)(UIView*,SEL);
++static void n_move(UIView *v,SEL c){o_move(v,c);if(v.window)v.backgroundColor=[UIColor colorWithDynamicProvider:^UIColor*(UITraitCollection *t){return t.userInterfaceStyle==UIUserInterfaceStyleDark?[UIColor colorWithWhite:.11 alpha:1]:[UIColor colorWithRed:.82 green:.83 blue:.86 alpha:1];}];}
++static void behind(void){BOOL(*f)(void)=dlsym(RTLD_DEFAULT,"_UISolariumEnabled");Class k=objc_getClass("_UIRemoteKeyboardPlaceholderView");if(!f||!k||f())return;
++	SEL s=@selector(didMoveToWindow);Method m=class_getInstanceMethod(k,s);o_move=(void*)method_getImplementation(m);if(!class_addMethod(k,s,(IMP)n_move,method_getTypeEncoding(m)))method_setImplementation(m,(IMP)n_move);}
 +__attribute__((constructor)) static void start(void){
++	dispatch_async(dispatch_get_main_queue(),^{behind();});
 +	if(access("/private/var/db/kb.off",0)==0)return;
 +	Class k=objc_getClass("UIKeyboardImpl");KB=objc_getClass("UIKeyboard");if(!k||!KB||!class_getClassMethod(KB,sel_registerName("activeKeyboard")))return;
 +	const char *n[2]={"deviceSpecificPaddingForInterfaceOrientation:inputMode:","deviceSpecificStaticHitBufferForInterfaceOrientation:inputMode:"};IMP f[2]={(IMP)n0,(IMP)n1};int got=0;
@@ -3530,13 +3574,13 @@ index 00000000..0b1b1e58
 +</dict></plist>
 diff --git a/tools/ios27/s9plus/looksmgr/main.m b/tools/ios27/s9plus/looksmgr/main.m
 new file mode 100644
-index 00000000..32962b6a
+index 00000000..e1687a6a
 --- /dev/null
 +++ b/tools/ios27/s9plus/looksmgr/main.m
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,245 @@
 +/*
 + * looksmgr: the effects and the phone's two screen sizes, one tap and a restart. The size is a line in /private/var/db/hakios-screen that the kernel reads as it starts.
-+ * As a tool:  looksmgr get | set W H | set motion|solid 0/1 | set tint 0..1 | restart
++ * As a tool:  S9Res get | set W H | set motion|solid 0/1 | set tint 0..1 | restart
 + */
 +#import <UIKit/UIKit.h>
 +#include <dlfcn.h>
@@ -3569,6 +3613,37 @@ index 00000000..32962b6a
 +	CFPreferencesAppSynchronize(d);
 +	notify_post("UIViewGlassLegibilityUpdateNotification");
 +	notify_post("UIViewGlassTintAmountUpdateNotification");
++}
++#define FLAT_FILE "/private/var/db/noglass"
++#define FEATURE_FILE "/private/var/preferences/FeatureFlags/Domain/SwiftUI.plist"
++extern BOOL _UISolariumEnabled(void);
++static BOOL flat(void)
++{
++	char b = '0';
++	int f = open(FLAT_FILE, O_RDONLY);
++	if (f < 0) return NO;
++	(void)read(f, &b, 1);
++	close(f);
++	return b != '0';
++}
++/* SpringBoard reads the file as it starts, so it is asked to start again: about two seconds. */
++static BOOL set_flat(BOOL v)
++{
++	int f = open(FLAT_FILE, O_WRONLY);
++	if (f < 0) return NO;
++	BOOL ok = write(f, v ? "1" : "0", 1) == 1 && fsync(f) == 0;
++	close(f);
++	/* The apps: iOS reads its feature switches once, as the phone starts. */
++	f = open(FEATURE_FILE, O_WRONLY | O_TRUNC);
++	if (f >= 0) {
++		char t[400];
++		int n = snprintf(t, sizeof(t), "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++		    "<plist version=\"1.0\"><dict><key>Solarium</key><dict><key>Enabled</key><%s/></dict></dict></plist>\n", v ? "false" : "true");
++		ok = write(f, t, n) == n && fsync(f) == 0 && ok;
++		close(f);
++	} else ok = NO;
++	if (ok) notify_post("org.s9.looks.relaunch");
++	return ok;
 +}
 +static CGSize running(void)
 +{
@@ -3623,6 +3698,7 @@ index 00000000..32962b6a
 +};
 +
 +@interface Main : UITableViewController
++- (void)say:(NSString *)m;
 +@end
 +@implementation Main
 +- (void)viewDidLoad
@@ -3633,22 +3709,22 @@ index 00000000..32962b6a
 +	[NSNotificationCenter.defaultCenter addObserver:self selector:@selector(again) name:UIApplicationWillEnterForegroundNotification object:nil];
 +}
 +- (void)again { [self.tableView reloadData]; }
-+- (BOOL)pending { return (int)chosen().width != (int)running().width; }
++- (BOOL)pending { return (int)chosen().width != (int)running().width || flat() == _UISolariumEnabled(); }
 +- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return self.pending ? 3 : 2; }
-+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return s == 0 ? 2 : s == 1 ? 3 : 1; }
++- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return s == 0 ? 2 : s == 1 ? 4 : 1; }
 +- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s { return s == 0 ? @"Resolution" : s == 1 ? @"Effects" : nil; }
 +- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s
 +{
-+	if (s == 1) return @"Effects change right away, no restart needed. Reduce Transparency removes the live blurs, which saves the most graphics work.";
++	if (s == 1) return @"Fast Look replaces Liquid Glass on the Home Screen and in Control Center with flat tiles over one shared blur: the smoothest setting. The Home Screen reloads when you change it; apps follow after a restart. Reduce Transparency removes the live blurs, which saves the most graphics work.";
 +	return s ? nil : [NSString stringWithFormat:@"Now running at %d × %d.%@", (int)running().width, (int)running().height,
-+	    self.pending ? @" The new resolution starts after a restart." : @""];
++	    (int)chosen().width != (int)running().width ? @" The new resolution starts after a restart." : @""];
 +}
 +- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)i
 +{
 +	UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 +	if (i.section == 1) {
 +		c.selectionStyle = UITableViewCellSelectionStyleNone;
-+		c.textLabel.text = @[@"Liquid Glass", @"Reduce Transparency", @"Reduce Motion"][i.row];
++		c.textLabel.text = @[@"Liquid Glass", @"Reduce Transparency", @"Reduce Motion", @"Fast Look"][i.row];
 +		if (i.row == 0) {
 +			UISegmentedControl *g = [[UISegmentedControl alloc] initWithItems:@[@"Clear", @"Half", @"Tinted"]];
 +			g.selectedSegmentIndex = tint() < 0.25 ? 0 : tint() < 0.75 ? 1 : 2;
@@ -3657,7 +3733,7 @@ index 00000000..32962b6a
 +		} else {
 +			UISwitch *w = [UISwitch new];
 +			w.tag = i.row;
-+			w.on = i.row == 1 ? solid() : motion();
++			w.on = i.row == 1 ? solid() : i.row == 2 ? motion() : flat();
 +			[w addTarget:self action:@selector(flip:) forControlEvents:UIControlEventValueChanged];
 +			c.accessoryView = w;
 +		}
@@ -3675,7 +3751,12 @@ index 00000000..32962b6a
 +	c.accessoryType = (int)chosen().width == S[i.row].w ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
 +	return c;
 +}
-+- (void)flip:(UISwitch *)w { if (w.tag == 1) set_solid(w.on); else set_motion(w.on); }
++- (void)flip:(UISwitch *)w {
++	if (w.tag == 1) set_solid(w.on);
++	else if (w.tag == 2) set_motion(w.on);
++	else if (!set_flat(w.on)) { w.on = flat(); [self say:@"The setting could not be saved."]; }
++	if (w.tag == 3) [self performSelector:@selector(again) withObject:nil afterDelay:0.4];
++}
 +- (void)glass:(UISegmentedControl *)g { set_tint(g.selectedSegmentIndex / 2.0); }
 +- (void)say:(NSString *)m
 +{
@@ -3730,20 +3811,156 @@ index 00000000..32962b6a
 +			if ([v isEqual:@"set"] && argc == 4) {
 +				double n = atof(argv[3]);
 +				if ([k isEqual:@"motion"]) set_motion(n != 0);
++				if ([k isEqual:@"flat"]) printf("flat saved %d\n", set_flat(n != 0));
 +				if ([k isEqual:@"solid"]) set_solid(n != 0);
 +				if ([k isEqual:@"tint"]) set_tint(n);
 +			}
 +			CGSize r = running(), c = chosen();
-+			printf("size %gx%g (chosen %gx%g) motion %d solid %d tint %g\n", r.width, r.height, c.width, c.height, motion(), solid(), tint());
++			printf("size %gx%g (chosen %gx%g) motion %d solid %d tint %g flat %d (apps now %d)\n", r.width, r.height, c.width, c.height, motion(), solid(), tint(), flat(), !_UISolariumEnabled());
 +			return 0;
 +		}
 +		if ([v isEqual:@"restart"]) { puts(restart().UTF8String); sleep(5); return 0; }
 +		return UIApplicationMain(argc, argv, nil, NSStringFromClass(App.class));
 +	}
 +}
+diff --git a/tools/ios27/s9plus/ng.m b/tools/ios27/s9plus/ng.m
+new file mode 100644
+index 00000000..96e9f696
+--- /dev/null
++++ b/tools/ios27/s9plus/ng.m
+@@ -0,0 +1,129 @@
++// ng.dylib: SpringBoard without Liquid Glass: the classic blurs instead. After "noglass" 0.1 by meowfox (jinsb.meowfox.net, a script for jinsb), whose findings about
++// which methods put the glass on are used here; written anew in Objective-C. Not taken: its own Wi-Fi menu.   On while /private/var/db/noglass exists.
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++#import <objc/message.h>
++#include <unistd.h>
++@interface UIView(ng) -(id)_background; -(void)_setBackground:(id)b; @end
++@interface NSObject(ng) -(UIView*)backgroundView; -(UIView*)elasticContentView; -(BOOL)moduleProvidesOwnPlatter; -(BOOL)contentModuleProvidesOwnPlatter; -(NSArray*)containerViewPlatters;
++-(UIView*)searchAffordanceReferenceBackgroundView; -(UIView*)searchBackgroundView; -(UIView*)auxiliaryView; -(UIView*)_pageControlContentView; -(UIView*)_platterBackgroundView; -(id)pageControl;
++-(UIView*)buttonView; -(BOOL)suppressesBackground; -(BOOL)useTintedGlassAppearance; -(void)setUseTintedGlassAppearance:(BOOL)y; -(UIView*)normalStateBackgroundView; -(UIView*)iconListView; -(double)continuousCornerRadius; @end
++enum{THIN6=6,THIN=7,CCDARK=16};enum{POD=18180624,PILL,TILE=18180628,CUSTOM};
++static int busy;static Class Glass,VEV,GE,GCE;static unsigned hooks;
++static BOOL is(id o,const char*n){Class c=objc_getClass(n);return c&&[o isKindOfClass:c];}
++static UIBlurEffect *blur(int s){static NSMutableDictionary*d;if(!d)d=[NSMutableDictionary new];UIBlurEffect*e=d[@(s)];if(!e)d[@(s)]=e=[UIBlurEffect effectWithStyle:s];return e;}
++static BOOL isGlassEffect(id e){return e&&((GE&&[e isKindOfClass:GE])||(GCE&&[e isKindOfClass:GCE]));}
++static Method own(const char*c,const char*s,Class*k){*k=objc_getClass(c);if(!*k)return NULL;return class_getInstanceMethod(*k,sel_registerName(s));}
++static void put(Class k,Method m,IMP n){if(!class_addMethod(k,method_getName(m),n,method_getTypeEncoding(m)))method_setImplementation(m,n);hooks++;}
++typedef void(*V6)(id,SEL,void*,void*,void*,void*,void*,void*);
++// before: YES = Apple's is not called; after: runs behind it. (Integer and pointer arguments only, six at most, nothing given back.)
++static void around(const char*c,const char*s,BOOL(^before)(id),void(^after)(id)){
++	Class k;Method m=own(c,s,&k);if(!m)return;char r[8];method_getReturnType(m,r,8);if(r[0]!='v')return;
++	for(unsigned i=2;i<method_getNumberOfArguments(m);i++){char t[64];method_getArgumentType(m,i,t,64);if(t[0]=='d'||t[0]=='f'||t[0]=='{')return;}
++	V6 o=(V6)method_getImplementation(m);SEL q=method_getName(m);
++	put(k,m,imp_implementationWithBlock(^(id me,void*a,void*b,void*d,void*e,void*f,void*g){if(before&&!busy&&before(me))return;o(me,q,a,b,d,e,f,g);if(after&&!busy)after(me);}));
++}
++static void says(const char*c,const char*s,BOOL(^f)(id me,BOOL was)){
++	Class k;Method m=own(c,s,&k);if(!m)return;char r[8];method_getReturnType(m,r,8);if(r[0]!='B'&&r[0]!='c')return;
++	BOOL(*o)(id,SEL)=(void*)method_getImplementation(m);SEL q=method_getName(m);put(k,m,imp_implementationWithBlock(^BOOL(id me){return f(me,o(me,q));}));
++}
++static void material(UIView*v,int style,BOOL clear){
++	if(!v||![v isKindOfClass:UIView.class])return;UIBlurEffect*e=style?blur(style):nil;busy++;
++	if(clear&&v.backgroundColor&&![v.backgroundColor isEqual:UIColor.clearColor])v.backgroundColor=UIColor.clearColor;
++	if([v isKindOfClass:VEV]&&style){if(![((UIVisualEffectView*)v).effect isEqual:e])((UIVisualEffectView*)v).effect=e;}
++	else{id now=[v _background];if(now!=e&&![now isEqual:e])[v _setBackground:e];}
++	busy--;
++}
++static void panel(UIView*host,int tag,int style,double tint,double radius,UIView*below){
++	if(!host)return;if([host isKindOfClass:VEV]){material(host,style,YES);return;}
++	material(host,0,YES);UIVisualEffectView*p=nil;for(UIView*x in host.subviews)if(x.tag==tag){p=(id)x;break;}
++	busy++;BOOL fresh=!p;
++	if(fresh){p=[[UIVisualEffectView alloc]initWithEffect:blur(style)];if(tint>0)p.contentView.backgroundColor=[UIColor colorWithWhite:1 alpha:tint];p.tag=tag;p.userInteractionEnabled=NO;p.clipsToBounds=YES;p.autoresizingMask=18;p.layer.cornerCurve=kCACornerCurveContinuous;}
++	if(!CGRectEqualToRect(p.frame,host.bounds))p.frame=host.bounds;if(p.layer.cornerRadius!=radius)p.layer.cornerRadius=radius;
++	if(fresh){if(below&&below.superview==host)[host insertSubview:p belowSubview:below];else[host insertSubview:p atIndex:0];}
++	busy--;
++}
++// Control Centre: its background is blurred once already, so a tile is a plain tint over it (a blur behind each of them cost half the frames)
++#define FLATC [UIColor colorWithWhite:1 alpha:.17]
++static void flat(UIView*v){
++	if(![v isKindOfClass:UIView.class])return;busy++;if([v isKindOfClass:VEV]){if(((UIVisualEffectView*)v).effect)((UIVisualEffectView*)v).effect=nil;}else if([v _background])[v _setBackground:nil];
++	static UIColor*c;if(!c)c=FLATC;if(v.backgroundColor!=c&&![v.backgroundColor isEqual:c])v.backgroundColor=c;busy--;
++}
++static void flatpanel(UIView*host,int tag,double radius){
++	busy++;if([host _background])[host _setBackground:nil];UIView*p=nil;for(UIView*x in host.subviews)if(x.tag==tag){p=x;break;}
++	if(!p){p=[[UIView alloc]initWithFrame:host.bounds];p.tag=tag;p.userInteractionEnabled=NO;p.autoresizingMask=18;p.layer.cornerCurve=kCACornerCurveContinuous;p.backgroundColor=FLATC;[host insertSubview:p atIndex:0];}
++	if(!CGRectEqualToRect(p.frame,host.bounds))p.frame=host.bounds;if(p.layer.cornerRadius!=radius)p.layer.cornerRadius=radius;busy--;
++}
++static double rad(UIView*v,double part){double r=v.layer.cornerRadius;return r>0?r:MIN(v.bounds.size.width,v.bounds.size.height)*part;}
++static void pill(UIView*v){if(!v)return;panel(v,PILL,THIN6,.12,MIN(v.bounds.size.width,v.bounds.size.height)/2,nil);}
++static void pod(UIView*v){if(v&&v.bounds.size.width>0)panel(v,POD,THIN6,.12,rad(v,.2),nil);}
++static void tile(UIView*v,int tag,double r){if(v)flatpanel(v,tag,r>0?r:v.layer.cornerRadius);}
++static void searchpill(UIView*v){
++	pill(v);if([v respondsToSelector:@selector(searchAffordanceReferenceBackgroundView)]){UIView*r=[v searchAffordanceReferenceBackgroundView];if(r.superview&&r!=v)pill(r);}
++}
++static void accessory(UIView*v){
++	UIView*a=[v respondsToSelector:@selector(auxiliaryView)]?[v auxiliaryView]:nil;if(!a)return;if(is(a,"SBHSearchPillView"))searchpill(a);
++	id pc=[v respondsToSelector:@selector(pageControl)]?[v pageControl]:nil;UIView*p=[pc respondsToSelector:@selector(_platterBackgroundView)]?[pc _platterBackgroundView]:nil;
++	if(p&&p!=a)pill(p);
++}
++static void platter(UIView*v){ // (sliders and the player keep their own round shape: the material itself; the others get a panel)
++	if(is(v,"_CCUIBaseSliderContentView")||is(v,"_TtC13MediaControls33MediaControlsModuleBackgroundView"))flat(v);else tile(v,CUSTOM,0);}
++static void install(void){
++	Glass=objc_getClass("_UIViewGlass");VEV=UIVisualEffectView.class;GE=objc_getClass("UIGlassEffect");GCE=objc_getClass("UIGlassContainerEffect");
++	// any glass set directly
++	{Method m=class_getInstanceMethod(UIView.class,@selector(_setBackground:));if(m&&Glass){void(*o)(id,SEL,id)=(void*)method_getImplementation(m);hooks++;
++		method_setImplementation(m,imp_implementationWithBlock(^(UIView*v,id b){o(v,@selector(_setBackground:),!busy&&[b isKindOfClass:Glass]?blur(THIN6):b);}));}}
++	{Method m=class_getInstanceMethod(VEV,@selector(setEffect:));void(*o)(id,SEL,id)=(void*)method_getImplementation(m);hooks++;
++		method_setImplementation(m,imp_implementationWithBlock(^(UIView*v,id e){o(v,@selector(setEffect:),!busy&&isGlassEffect(e)?blur(THIN6):e);}));}
++	{Method m=class_getInstanceMethod(VEV,@selector(initWithEffect:));void*(*o)(void*,SEL,id)=(void*)method_getImplementation(m);hooks++; // (as plain pointers: init takes and gives its object)
++		method_setImplementation(m,imp_implementationWithBlock(^void*(__unsafe_unretained UIView*v,id e){return o((__bridge void*)v,@selector(initWithEffect:),!busy&&isGlassEffect(e)?blur(THIN6):e);}));}
++	// the named looks of the Home Screen
++	for(NSString*s in @[@"sbh_applyDockGlass",@"sbh_applyDockGlassWithGrouping:",@"sbh_applyDockGlassWithUserInterfaceStyle:",@"sbh_applyDockGlassWithGrouping:userInterfaceStyle:",@"sbh_applyFolderGlass",@"sbh_applyFolderGlassWithGrouping:",
++		@"sbh_applyFolderGlassWithGrouping:userInterfaceStyle:",@"sbh_applyAppLibrarySearchGlassWithGrouping:"])around("UIView",s.UTF8String,^BOOL(id v){material(v,THIN6,YES);return YES;},nil);
++	for(NSString*s in @[@"sbh_applyAppLibraryPodGlass",@"sbh_applyAppLibraryPodGlassWithGrouping:"])around("UIView",s.UTF8String,^BOOL(id v){pod(v);return YES;},nil);
++	around("UIView","sbh_applySearchPillGlassWithUserInterfaceStyle:grouping:",^BOOL(id v){pill(v);return YES;},nil);
++	// decoration only, asked for beside the picture: nothing in its place
++	for(NSString*s in @[@"sbh_applyGlass",@"sbh_applyClearGlass",@"sbh_applyClearGlassWithGrouping:",@"sbh_applyCloseBoxGlass",@"sbh_applyCloseBoxFauxGlassRim",@"sbh_applyGlassWithTintColor:"])
++		around("UIView",s.UTF8String,^BOOL(id v){material(v,THIN6,NO);return YES;},nil);
++	for(NSString*s in @[@"sbh_applyAppIconGlass",@"sbh_applyAppIconGlassWithGrouping:",@"sbh_applyAppIconGlassWithTintColor:",@"sbh_applyAppIconGlassWithTintColor:allowingGrouping:",
++		@"sbh_applyWidgetGlassWithTintColor:userInterfaceStyle:allowingGrouping:boostsWhitePoint:",@"sbh_applyWidgetGlassWithTintColor:userInterfaceStyle:allowingGrouping:boostsWhitePoint:meshed:"])
++		around("UIView",s.UTF8String,^BOOL(id v){return YES;},nil);
++	around("SBFolderBackgroundView","updateGlass",^BOOL(id v){material(v,THIN6,YES);return YES;},nil);
++	around("SBDockView","_applyGlass",^BOOL(id v){UIView*b=[v backgroundView];if(!b)return NO;material(b,THIN6,YES);return YES;},nil);
++	for(NSString*s in @[@"viewDidLoad",@"viewWillAppear:",@"categoryDidUpdate:"])around("SBHLibraryCategoryIconViewController",s.UTF8String,nil,^(UIViewController*c){
++		if(!c.isViewLoaded)return;UIView*l=[c iconListView],*h=l.superview;if(!h)return;material(l,0,YES);panel(h,POD,THIN6,.12,[c continuousCornerRadius]?:rad(h,.2),l);});
++	around("SBHVisualStylingView","_updateVisualStyling",nil,^(UIView*v){if(is(v,"SBHLibrarySearchSimplifiedBackgroundView"))material(v,THIN6,YES);else if(is(v,"SBHLibraryCategoryPodBackgroundView"))pod(v);});
++	for(NSString*s in @[@"setBackgroundView:",@"layoutSubviews",@"_updateBackgroundViewUserInterfaceStyle"])around("SBHSearchPillView",s.UTF8String,nil,^(id v){searchpill(v);});
++	for(NSString*s in @[@"_updateGlassBackgroundAllowingGrouping:",@"_applyCurrentMode",@"layoutSubviews"])around("SBFolderScrollAccessoryView",s.UTF8String,nil,^(id v){accessory(v);});
++	for(NSString*s in @[@"_setUpSearchBackground",@"viewDidAppear:"])around("SBSpotlightPresentableViewController",s.UTF8String,nil,^(UIViewController*c){if(c.isViewLoaded){UIView*b=[c searchBackgroundView];if(b)material(b,THIN6,NO);}});
++	// notifications and the lock screen
++	says("PLPlatterView","_shouldConfigureGlass",^BOOL(id v,BOOL was){return is(v,"NCPlatterView")?NO:was;});
++	says("CSCoverSheetViewController","_shouldAllowGlassCoverSheet",^BOOL(id v,BOOL was){return NO;});
++	around("UIView","nc_configureGlassWithGlassConfiguration:",^BOOL(id v){material(v,THIN,NO);return YES;},nil);
++	// Control Centre
++	for(NSString*s in @[@"ccui_applyGlass",@"ccui_applyGlassWithGrouping:",@"ccui_applyClearGlass",@"ccui_applyGalleryGlass",@"ccui_applyGalleryGlassWithGrouping:",@"ccui_applySubduedGlass",@"ccui_applySubduedGlassWithGrouping:",@"mru_setGlassBackground"])
++		around("UIView",s.UTF8String,^BOOL(id v){flat(v);return YES;},nil);
++	around("CCUIContentModuleContentContainerView","_configureGlass",^BOOL(id v){if([v moduleProvidesOwnPlatter])return NO;tile(v,TILE,0);return YES;},nil);
++	around("CCUIContentModuleContentContainerView","layoutSubviews",nil,^(id v){if(![v moduleProvidesOwnPlatter])tile(v,TILE,0);});
++	around("CCUILabeledRoundButton","layoutSubviews",nil,^(id v){UIView*b=[v buttonView];if(!b||[b suppressesBackground])return;if([b useTintedGlassAppearance])[b setUseTintedGlassAppearance:NO];
++		UIView*g=[b normalStateBackgroundView];if(g)tile(g,CUSTOM,MIN(g.bounds.size.width,g.bounds.size.height)/2);});
++	{Class k;Method m=own("CCUIContentModuleContainerViewController","_applyTreatmentToContainerView:",&k);if(m){void(*o)(id,SEL,id)=(void*)method_getImplementation(m);
++		put(k,m,imp_implementationWithBlock(^(id c,UIView*v){if(busy||![v isKindOfClass:UIView.class]||![c contentModuleProvidesOwnPlatter]){o(c,sel_registerName("_applyTreatmentToContainerView:"),v);return;}platter(v);}));}}
++	around("CCUIContentModuleContainerViewController","viewDidAppear:",nil,^(id c){if([c contentModuleProvidesOwnPlatter])for(UIView*v in [c containerViewPlatters])platter(v);});
++	around("_TtC13MediaControls33MediaControlsModuleBackgroundView","layoutSubviews",nil,^(id v){platter(v);});
++	// the keyboard's plain look
++	says("UIKeyboardPreferencesController","colorAdaptiveKeyboardEnabled",^BOOL(id v,BOOL was){return NO;});says("UIKBRenderConfig","colorAdaptiveBackground",^BOOL(id v,BOOL was){return NO;});
++	fprintf(stderr,"ng: %u hooks\n",hooks);
++}
++/* The system-wide switch (feature SwiftUI/Solarium off) leaves SpringBoard with solid tiles. Here UIKit is told glass is there, so this file's flat look takes its place.
++   _UISolariumEnabled starts: adrp,ldr,cmn,b.ne,adrp x8,page; ldrb w0,[x8,#off] */
++#include <dlfcn.h>
++static void uikit_glass(void){BOOL(*f)(void)=dlsym(RTLD_DEFAULT,"_UISolariumEnabled");if(!f||f())return;
++	const unsigned *w=(const unsigned*)((uintptr_t)f&0xfffffffffful);unsigned a=w[4],b=w[5];
++	if((a&0x9f00001f)!=0x90000008||(b&0xffc003ff)!=0x39400100)return;
++	long q=((a>>29)&3)|(((a>>5)&0x7ffff)<<2);if(q&(1<<20))q-=1<<21;
++	*(volatile unsigned char*)((((uintptr_t)(w+4))&~0xffful)+(q<<12)+((b>>10)&0xfff))=1;}
++__attribute__((constructor)) static void begin(void){if(strcmp(getprogname(),"SpringBoard"))return;char b[2]={0};int fd=open("/private/var/db/noglass",0);if(fd<0)return;read(fd,b,1);close(fd);if(b[0]=='0')return;
++	/* launchd starts SpringBoard with the glass flag on; asking UIKit here, before the display server answers, hung it for 15 s and killed it at every boot */
++	const char*e=getenv("FEATUREFLAGS_ENABLED");int on=e&&strstr(e,"Solarium");
++	dispatch_async(dispatch_get_main_queue(),^{if(!on)uikit_glass();install();});}
 diff --git a/tools/ios27/s9plus/s9sb.m b/tools/ios27/s9plus/s9sb.m
 new file mode 100644
-index 00000000..fd4dbf29
+index 00000000..73ffe692
 --- /dev/null
 +++ b/tools/ios27/s9plus/s9sb.m
 @@ -0,0 +1,296 @@
@@ -4026,7 +4243,7 @@ index 00000000..fd4dbf29
 +/* Two starts in a row that ended within 40 s: this start goes without the library, so that a fault of ours cannot keep the phone in a loop. */
 +static BOOL faulty(void){const char *p="/private/var/mobile/Library/s9sb.starts";char b[2]={'0',0};int fd=open(p,O_RDWR|O_CREAT,0644);if(fd<0)return NO;if(read(fd,b,1)!=1||b[0]<'0'||b[0]>'9')b[0]='0';int n=b[0]-'0';b[0]=n<9?n+'1':'9';pwrite(fd,b,1,0);close(fd);
 +	after(40,^{int f=open(p,O_WRONLY);if(f>=0){pwrite(f,"0",1,0);close(f);}});if(n>=2)fprintf(LOGF,"s9sb: %d short starts in a row: off this time\n",n);return n>=2;}
-+__attribute__((constructor)) static void start(void){if(faulty())return;materials();library();hook(objc_getClass("SBApplicationInfo"),"disablesClassicMode",n_dcm,&o_dcm);screentype();notchless();after(11,^{ccready();});after(8,^{sbup=YES;});
++__attribute__((constructor)) static void start(void){{int t;notify_register_dispatch("org.s9.looks.relaunch",&t,dispatch_get_main_queue(),^(int q){exit(0);});}if(faulty())return;dlopen("/usr/lib/ng.dylib",RTLD_NOW);materials();library();hook(objc_getClass("SBApplicationInfo"),"disablesClassicMode",n_dcm,&o_dcm);screentype();notchless();after(11,^{ccready();});after(8,^{sbup=YES;});
 +	hook(objc_getClass("SBTodayViewController"),"iconListView:didAddIconView:",n_added,&o_added);
 +	hook(objc_getClass("SBTodayViewController"),"viewWillAppear:",n_wa,&o_wa);hook(objc_getClass("SBTodayViewController"),"viewDidDisappear:",n_dd,&o_dd);
 +	hook(objc_getClass("SBHomeScreenController"),"_newTodayViewControllerWithIconManager:iconListModel:rootFolder:location:",n_new,&o_new);

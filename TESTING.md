@@ -49,3 +49,13 @@
 - **Control Centre appears sooner.** iOS built two status bars again and prepared the keyboard at every opening, before the first frame. The bars are now kept between openings (upright only), and the window takes the keyboard 1.2 s later. First frame after a very fast swipe: 138 to 147 ms, against 241 to 249 ms with this turned off. Portrait screenshots looked the same with and without it. Control Centre in landscape was not checked.
 - `/private/var/db/ccb.off` (an empty file) turns this off.
 - After a restart with this change, six rounds of the app test ran without a SpringBoard restart. The audio service restarted once, for a reason that was not found.
+
+## Added on 2 January 2027
+
+- **Web pages run their scripts 2.7 times faster.** Safari compiles JavaScript into code full of signed branches (arm64e), which the phone's cores do not have. The kernel worked out each one by hand, up to 1.4 million times a second. Now it writes the plain instruction in its place the first time. Speedometer 3.1, three rounds, one run each: 1.78 before, 4.76 after. `kern.hakios.jit_fix=0` turns this off.
+- **Programs no longer die when a signal arrives during a page-in.** The code that applies a program's links to a page read the neighbouring pages too, and reported an interruption there as a memory error. The program was killed with SIGBUS. The App Store's signing helper died this way. Clearing the file cache and opening the App Store triggered it on the first try; after the fix it did not happen in 8 tries. The same mistake was in the code for system libraries and is fixed there too.
+- **Reading just past the end of a file gives zeros.** iOS programs see 16 KB pages, and the kernel uses 4 KB ones. Reading in the last 16 KB page, but after the file's end, was an error. This probably explains a crash of the wallpaper extension, which was not reproduced.
+- **The disk driver copies straight to a request's pages.** Files read and written the old and the new way had the same checksums. `kern.hakios.ufs_direct=0` turns this off.
+- **Liquid Glass is off by default.** The system's own switch does it for the apps, and `ng.dylib` for SpringBoard.
+- About 10 minutes of the app test, 10 rounds: no app crashed and SpringBoard did not restart.
+- The kernel compiles from these patches and the public sources. That exact build was not installed on the phone, and the changed `99-zs9plus.sh` step was not run on a whole root: its libraries were built, and its change to the list of services was made and undone on a copy.

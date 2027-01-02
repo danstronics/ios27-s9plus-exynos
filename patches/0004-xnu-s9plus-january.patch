@@ -1,0 +1,507 @@
+diff --git a/bsd/dev/herolte_ufs.c b/bsd/dev/herolte_ufs.c
+index 6cb8662..129c991 100644
+--- a/bsd/dev/herolte_ufs.c
++++ b/bsd/dev/herolte_ufs.c
+@@ -19,7 +19,8 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/msgbuf.h>
+-#include <sys/buf.h>
++#include <sys/buf_internal.h>
++#include <sys/ubc.h>
+ #include <sys/conf.h>
+ #include <sys/disk.h>
+ #include <sys/errno.h>
+@@ -52,6 +53,8 @@
+ #include <sys/hakios.xnu.h>
+ #include "herolte_ufs_wfilter.h"
+ #include "herolte_ufs_priv.h"
++#include <mach/memory_object_types.h>
++extern vm_offset_t phystokv(uint64_t pa);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -767,9 +770,50 @@ herolte_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype,
+ 	return 0;
+ }
+ 
++int hakios_ufs_direct = 1;
++uint32_t hakios_ufs_mapfail;
++
++/* The pages of a cluster request, when they all are there; NULL: it has an address already (or needs buf_map). */
++static upl_page_info_t *
++ufs_pages(buf_t bp, uint32_t count)
++{
++	upl_page_info_t *pl;
++
++	if (!hakios_ufs_direct || !(bp->b_flags & B_CLUSTER) || bp->b_upl == NULL ||
++	    (bp->b_real_bp != NULL && ((buf_t)bp->b_real_bp)->b_datap != 0) || (pl = UPL_GET_INTERNAL_PAGE_LIST(bp->b_upl)) == NULL) {
++		return NULL;
++	}
++	for (uint64_t i = bp->b_uploffset >> PAGE_SHIFT; i <= ((uint64_t)bp->b_uploffset + count - 1) >> PAGE_SHIFT; i++) {
++		if (upl_phys_page(pl, (int)i) == 0) {
++			return NULL;
++		}
++	}
++	return pl;
++}
++
++/* len bytes between the bounce buffer and the request at `at` */
++static void
++ufs_copy(upl_page_info_t *pl, uint64_t uploff, caddr_t vaddr, uint32_t at, char *bounce, uint32_t len, bool in)
++{
++	if (pl == NULL) {
++		memcpy(in ? vaddr + at : bounce, in ? bounce : vaddr + at, len);
++		return;
++	}
++	while (len) {
++		uint64_t o = uploff + at;
++		uint32_t n = MIN(len, PAGE_SIZE - (uint32_t)(o & PAGE_MASK));
++		char *p = (char *)phystokv(ptoa_64(upl_phys_page(pl, (int)(o >> PAGE_SHIFT)))) + (o & PAGE_MASK);
++		memcpy(in ? p : bounce, in ? bounce : p, n);
++		at += n;
++		bounce += n;
++		len -= n;
++	}
++}
++
+ static void
+ herolte_ufs_strategy(buf_t bp)
+ {
++	upl_page_info_t *pl = NULL;
+ 	int error = 0;
+ 	caddr_t vaddr = NULL;
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
+@@ -790,9 +834,16 @@ herolte_ufs_strategy(buf_t bp)
+ 	if (count == 0) {
+ 		goto done;
+ 	}
+-	if (buf_map(bp, &vaddr)) {
+-		error = EIO;
+-		goto done;
++	pl = ufs_pages(bp, count);
++	for (int tries = 0; pl == NULL && (error = buf_map(bp, &vaddr)) != 0; tries++) {
++		if (hakios_ufs_mapfail++ < 20) {
++			printf("HEROLTE UFS: no mapping for a request of %u bytes at %llu (error %d, try %d)\n", count, off, error, tries);
++		}
++		if (tries == 50) {
++			error = EIO;
++			goto done;
++		}
++		delay_for_interval(2, NSEC_PER_MSEC);
+ 	}
+ 
+ 	for (uint32_t done = 0; done < count;) {
+@@ -807,7 +858,7 @@ herolte_ufs_strategy(buf_t bp)
+ 		if (rd) {
+ 			error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			if (!error) {
+-				memcpy(vaddr + done, (const char *)bounce + skip, want);
++				ufs_copy(pl, bp->b_uploffset, vaddr, done, (char *)bounce + skip, want, true);
+ 			}
+ 		} else {
+ 			/* Partial device blocks at either end: read, merge, write back. */
+@@ -815,7 +866,7 @@ herolte_ufs_strategy(buf_t bp)
+ 				error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			}
+ 			if (!error) {
+-				memcpy((char *)bounce + skip, vaddr + done, want);
++				ufs_copy(pl, bp->b_uploffset, vaddr, done, (char *)bounce + skip, want, false);
+ 				error = herolte_ufs_write_blocks(su.first_block + lba, blocks);
+ 			}
+ 		}
+@@ -826,10 +877,16 @@ herolte_ufs_strategy(buf_t bp)
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
+-	buf_unmap(bp);
++	if (pl == NULL) {
++		buf_unmap(bp);
++	}
+ 
+ done:
+ 	if (error) {
++		static uint32_t said;
++		if (said++ < 40) {
++			printf("HEROLTE UFS: a %s of %u bytes at %llu failed: %d\n", rd ? "read" : "write", count, off, error);
++		}
+ 		buf_seterror(bp, error);
+ 	}
+ 	buf_biodone(bp);
+diff --git a/bsd/dev/starlte_smp.c b/bsd/dev/starlte_smp.c
+index 49d090f..e1b1a2d 100644
+--- a/bsd/dev/starlte_smp.c
++++ b/bsd/dev/starlte_smp.c
+@@ -1053,3 +1053,16 @@ hakios_chains_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
+ }
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, chains, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, hakios_chains_sysctl, "I", "N: keep sweetprof_pid's chains from N ms on; 0: print them");
+ #endif
++
++extern int hakios_jit_fix;
++extern uint64_t hakios_jit_fixed;
++SYSCTL_INT(_kern_hakios, OID_AUTO, jit_fix, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_jit_fix, 0, "");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, jit_fixed, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_jit_fixed, "");
++
++extern int hakios_ufs_direct;
++SYSCTL_INT(_kern_hakios, OID_AUTO, ufs_direct, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_ufs_direct, 0, "");
++
++extern int hakios_eof_zero;
++extern uint32_t hakios_eof_zeroed;
++SYSCTL_INT(_kern_hakios, OID_AUTO, eof_zero, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_eof_zero, 0, "");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, eof_zeroed, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_eof_zeroed, 0, "");
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 604d137..87bb371 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6912,6 +6912,49 @@ sweet_exec_inject_init(void)
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_exec_inject_init);
+ 
++/* kern.exec_env: "VARIABLE=VALUE NAME NAME..." : the programs of these names start with the variable */
++static char sweet_exec_env[256] = "FEATUREFLAGS_ENABLED=SwiftUI/Solarium Photos Maps AppStore MobileSafari";
++SYSCTL_STRING(_kern, OID_AUTO, exec_env, CTLFLAG_RW | CTLFLAG_LOCKED, sweet_exec_env,
++    sizeof(sweet_exec_env), "VARIABLE=VALUE NAME...: programs started with the variable");
++
++static bool
++sweet_exec_env_for(struct image_params *imgp, char *env, size_t size)
++{
++	const char *path, *name, *p = sweet_exec_env;
++	size_t len, n = 0;
++
++	if (imgp->ip_strings == NULL) {
++		return false;
++	}
++	path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	name = strrchr(path, '/');
++	name = name != NULL ? name + 1 : path;
++	len = strlen(name);
++	while (p[n] != 0 && p[n] != ' ') {
++		n++;
++	}
++	if (n == 0 || n >= size || len == 0) {
++		return false;
++	}
++	for (const char *w = p + n; *w != 0;) {
++		size_t l = 0;
++
++		while (*w == ' ') {
++			w++;
++		}
++		while (w[l] != 0 && w[l] != ' ') {
++			l++;
++		}
++		if (l == len && strncmp(w, name, len) == 0) {
++			memcpy(env, p, n);
++			env[n] = 0;
++			return true;
++		}
++		w += l;
++	}
++	return false;
++}
++
+ /* whether an executable's path is inside an .app, .appex or .xpc bundle (a directory of that name above it) */
+ static bool
+ sweet_exec_in_bundle(const char *path)
+@@ -7327,6 +7370,22 @@ exec_extract_strings(struct image_params *imgp)
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
++	{
++		char extra[200];
++
++		if (sweet_exec_env_for(imgp, extra, sizeof(extra))) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(extra), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
+ 	/* one more variable for the programs that get a library inserted (sweet_exec_inject_env) */
+ 	if (sweet_exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
+ 		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
+diff --git a/bsd/vfs/vfs_cluster.c b/bsd/vfs/vfs_cluster.c
+index 7ae2f39..4adda66 100644
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -2867,6 +2867,9 @@ out:
+ 	           local_flags | CL_READ | CL_PAGEIN, (buf_t)NULL, (struct clios *)NULL, callback, callback_arg);
+ }
+ 
++int hakios_eof_zero = 1;
++uint32_t hakios_eof_zeroed;
++
+ int
+ cluster_pagein_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offset,
+     int size, off_t filesize, int flags, int (*callback)(buf_t, void *), void *callback_arg)
+@@ -2904,12 +2907,36 @@ cluster_pagein_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offse
+ 	 * or if the file offset isn't page aligned
+ 	 * or the size requested isn't a multiple of PAGE_SIZE
+ 	 */
++#define HAKIOS_TAIL 0x3fffLL
++	if (hakios_eof_zero && filesize > 0 && f_offset >= filesize && f_offset < ((filesize + HAKIOS_TAIL) & ~HAKIOS_TAIL) && (local_flags & CL_COMMIT) &&
++	    !(f_offset & PAGE_MASK_64) && !(size & PAGE_MASK) && !(upl_offset & PAGE_MASK)) {
++		const int in = (int)MIN((off_t)size, ((filesize + HAKIOS_TAIL) & ~HAKIOS_TAIL) - f_offset);
++
++		cluster_zero(upl, upl_offset, in, NULL);
++		ubc_upl_commit_range(upl, upl_offset, in, UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++		if (size > in) {
++			ubc_upl_abort_range(upl, upl_offset + in, size - in, UPL_ABORT_FREE_ON_EMPTY);
++		}
++		hakios_eof_zeroed++;
++		return 0;
++	}
+ 	if (f_offset < 0 || f_offset >= filesize ||
+ 	    (f_offset & PAGE_MASK_64) || (size & PAGE_MASK) || (upl_offset & PAGE_MASK)) {
+ 		if (local_flags & CL_COMMIT) {
+ 			ubc_upl_abort_range(upl, upl_offset, size, UPL_ABORT_FREE_ON_EMPTY | UPL_ABORT_ERROR);
+ 		}
+ 
++		{
++			static uint32_t said;
++			if (said++ < 40) {
++				const char *nm = vnode_getname(vp);
++				printf("HAKIOS PAGEIN: past the end or not aligned: %s offset %#llx size %#x upl offset %#x file %#llx\n", nm ? nm : "?", (uint64_t)f_offset, size,
++				    (uint32_t)upl_offset, (uint64_t)filesize);
++				if (nm) {
++					vnode_putname(nm);
++				}
++			}
++		}
+ 		if (f_offset >= filesize) {
+ 			ktriage_record(thread_tid(current_thread()), KDBG_TRIAGE_EVENTID(KDBG_TRIAGE_SUBSYS_CLUSTER, KDBG_TRIAGE_RESERVED, KDBG_TRIAGE_CL_PGIN_PAST_EOF), 0 /* arg */);
+ 		}
+@@ -2928,7 +2955,7 @@ cluster_pagein_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offse
+ 
+ 	if (size > rounded_size && (local_flags & CL_COMMIT)) {
+ 		ubc_upl_abort_range(upl, upl_offset + rounded_size,
+-		    size - rounded_size, UPL_ABORT_FREE_ON_EMPTY | UPL_ABORT_ERROR);
++		    size - rounded_size, UPL_ABORT_FREE_ON_EMPTY | (hakios_eof_zero ? 0 : UPL_ABORT_ERROR));
+ 	}
+ 
+ 	if ((io_size > SPLIT_PAGEIN_MAX_IOSIZE) && vnode_isonssd(vp) && split_pgin) {
+diff --git a/osfmk/arm64/sweet_a64e.c b/osfmk/arm64/sweet_a64e.c
+index 5933f62..ff1b2e1 100644
+--- a/osfmk/arm64/sweet_a64e.c
++++ b/osfmk/arm64/sweet_a64e.c
+@@ -962,6 +962,35 @@ emulate_fp16_m3_more(arm_saved_state_t *ss, arm_neon_saved_state64_t *ns, uint32
+ {
+ 	unsigned rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
+ 	uint32_t cpsr = get_saved_state_cpsr(ss);
++	if ((w & 0xFFE00C00) == 0x1EE00800 && ((w >> 12) & 15) <= 8) {  /* FMUL FDIV FADD FSUB FMAX FMIN FMAXNM FMINNM FNMUL Hd, Hn, Hm */
++		/* in double precision, then rounded once: exact (53 >= 2 * 11 + 2) */
++		boolean_t ints = ml_set_interrupts_enabled(FALSE);
++		uint64_t a = 0, b = 0, d[2] = { 0, 0 }, was = __builtin_arm_rsr64("FPCR"), sr = __builtin_arm_rsr64("FPSR"), out;
++		memcpy(&a, &ns->v.q[rn], 2);
++		memcpy(&b, &ns->v.q[rm], 2);
++		__builtin_arm_wsr64("FPCR", ns->fpcr);
++		__builtin_arm_wsr64("FPSR", ns->fpsr);
++#define H2(OP) __asm__ volatile (".arch_extension fp\n fmov d0, %1\n fmov d1, %2\n fcvt d0, h0\n fcvt d1, h1\n " OP " d0, d0, d1\n fcvt h0, d0\n fmov %0, d0" : "=r"(out) : "r"(a), "r"(b) : "memory")
++		switch ((w >> 12) & 15) {
++		case 0: H2("fmul"); break;
++		case 1: H2("fdiv"); break;
++		case 2: H2("fadd"); break;
++		case 3: H2("fsub"); break;
++		case 4: H2("fmax"); break;
++		case 5: H2("fmin"); break;
++		case 6: H2("fmaxnm"); break;
++		case 7: H2("fminnm"); break;
++		default: H2("fnmul"); break;
++		}
++#undef H2
++		ns->fpsr = (uint32_t)__builtin_arm_rsr64("FPSR");
++		__builtin_arm_wsr64("FPCR", was);
++		__builtin_arm_wsr64("FPSR", sr);
++		(void)ml_set_interrupts_enabled(ints);
++		d[0] = out & 0xffff;
++		memcpy(&ns->v.q[rd], d, 16);
++		return true;
++	}
+ 	if ((w & 0xFFE00C00) == 0x1EE00400) {                   /* FCCMP/FCCMPE Hn, Hm, #nzcv, cond */
+ 		uint32_t nzcv = w & 0xf;
+ 		if (fp16_cond_holds((w >> 12) & 0xf, cpsr)) {
+@@ -1071,6 +1100,60 @@ emulate_fp16_m3(arm_saved_state_t *ss, uint32_t w)
+ }
+ 
+ static bool sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w);
++
++/* The ARMv8.0 instruction that does what the emulator does for w (signatures are neither made nor checked here); 0 = none. */
++static uint32_t
++a64e_plain(uint32_t w)
++{
++	if ((w & 0xFFFFFBFF) == 0xD65F0BFF) {                   /* RETAA, RETAB -> RET */
++		return 0xD65F03C0;
++	}
++	if ((w & 0xFEFFF800) == 0xD61F0800) {                   /* BRA* -> BR */
++		return 0xD61F0000 | (w & 0x3E0);
++	}
++	if ((w & 0xFEFFF800) == 0xD63F0800) {                   /* BLRA* -> BLR */
++		return 0xD63F0000 | (w & 0x3E0);
++	}
++	if ((w & 0xFFFF8000) == 0xDAC10000 && ((w >> 10) & 0x3f) <= 17) {
++		return 0xD503201F;                              /* PAC*, AUT*, XPAC* -> NOP */
++	}
++	if ((w & 0xFF200400) == 0xF8200400) {                   /* LDRAA, LDRAB -> LDR, when the offset fits */
++		int32_t imm = (int32_t)(((w >> 12) & 0x1ff) | ((w >> 22) & 1) << 9);
++		if (imm & 0x200) {
++			imm -= 0x400;
++		}
++		imm *= 8;
++		if ((w & (1u << 11)) == 0 && imm >= 0) {
++			return 0xF9400000 | ((uint32_t)imm / 8) << 10 | (w & 0x3FF);
++		}
++		if (imm >= -256 && imm < 256) {
++			return ((w & (1u << 11)) ? 0xF8400C00 : 0xF8400000) | ((uint32_t)imm & 0x1ff) << 12 | (w & 0x3FF);
++		}
++	}
++	return 0;
++}
++
++extern bool hakios_jit_word(uint64_t va, uint32_t was, uint32_t now);
++int hakios_jit_fix = 1;
++uint64_t hakios_jit_fixed;
++
++/* After w at pc was emulated: if it is in memory made for generated code, leave the plain instruction there for the next time. */
++static void
++a64e_fix(uint64_t pc, uint32_t w)
++{
++	uint32_t n;
++
++	if (!hakios_jit_fix || (n = a64e_plain(w)) == 0 || !hakios_jit_word(pc, w, n)) {
++		return;
++	}
++	/* (also when the word was changed already: this core may have fetched the old one) */
++	uint64_t step = sweet_ucache_step(__builtin_arm_rsr64("CTR_EL0")), at = pc & ~(uint64_t)(SWEET_UCACHE_GRANULE - 1);
++	(void)sweet_copy_ucache((user_addr_t)at, SWEET_UCACHE_DC_CVAU, step);
++	(void)sweet_copy_ucache((user_addr_t)at, SWEET_UCACHE_IC_IVAU, step);
++	__asm__ volatile ("dsb ish; isb" ::: "memory");
++	hakios_jit_fixed++;
++}
++
+ bool
+ sweet_a64e_emulate(arm_saved_state_t *ss, uint32_t w)
+ {
+@@ -1100,6 +1183,7 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
+ 
+ 	if ((w & 0xFFFFFBFF) == 0xD65F0BFF) {                   /* RETAA, RETAB */
+ 		set_saved_state_pc(ss, reg_get(ss, 30, false));
++		a64e_fix(pc, w);
+ 		sweet_a64e_counts[0]++;
+ 		return true;
+ 	}
+@@ -1112,6 +1196,7 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
+ 			return false;
+ 		}
+ 		set_saved_state_pc(ss, target);
++		a64e_fix(pc, w);
+ 		sweet_a64e_counts[1]++;
+ 		return true;
+ 	}
+@@ -1131,12 +1216,14 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
+ 		}
+ 		reg_set(ss, rt, false, val);
+ 		set_saved_state_pc(ss, pc + 4);
++		a64e_fix(pc, w);
+ 		sweet_a64e_counts[2]++;
+ 		return true;
+ 	}
+ 	if ((w & 0xFFFF8000) == 0xDAC10000 && ((w >> 10) & 0x3f) <= 17) {
+ 		/* PACIA..AUTDB, PACIZA..AUTDZB, XPACI, XPACD: no signature to add or check */
+ 		set_saved_state_pc(ss, pc + 4);
++		a64e_fix(pc, w);
+ 		sweet_a64e_counts[3]++;
+ 		return true;
+ 	}
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+index bd19188..cadffaf 100644
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -1386,6 +1386,9 @@ retry:
+ 		return KERN_MEMORY_ERROR;
+ 	case VM_FAULT_BUSY:
+ 		return KERN_ALREADY_WAITING;
++	case VM_FAULT_INTERRUPTED:
++		/* a signal came in meanwhile: vm_fault_page() of the caller ends with KERN_ABORTED, and the access is made again */
++		return MACH_SEND_INTERRUPTED;
+ 	default:
+ 		return error_code ? error_code : KERN_MEMORY_ERROR;
+ 	}
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 9fe0784..be372ce 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -10078,3 +10078,44 @@ vm_corrupt_text_addr(uintptr_t va)
+ }
+ 
+ #endif /* DEBUG || DEVELOPMENT */
++
++/*
++ * Puts `now` where `was` is, in the page of generated code at va of the running program (sweet_a64e.c, a64e_fix). The page is found
++ * and held through its object, so it cannot be taken away meanwhile; the program's own mapping may be read-only. true = the word
++ * is `now` afterwards. Anything unusual (a copy-on-write page, a page that is not there): false, the caller goes on emulating.
++ */
++extern bool hakios_jit_word(uint64_t va, uint32_t was, uint32_t now);
++bool
++hakios_jit_word(uint64_t va, uint32_t was, uint32_t now)
++{
++	vm_map_t map = current_map();
++	vm_map_entry_t e;
++	bool ok = false;
++
++	if (!map->jit_entry_exists || (va & 3) != 0) {
++		return false;
++	}
++	VM_MAP_FIND_LOCK_CTX_DECLARE(ctx);
++	if (vm_map_find_entry_sh_locked(ctx, &map, va, VMRL_FIND_SH_DESCEND_INTO_CONSTANT) != KERN_SUCCESS) {
++		return false;
++	}
++	e = vm_map_found_entry_get_entry(ctx);
++	if (!e->is_sub_map && e->used_for_jit && !e->needs_copy && VME_OBJECT(e) != VM_OBJECT_NULL) {
++		vm_object_t o = VME_OBJECT(e);
++		vm_object_lock(o);
++		vm_page_t m = vm_page_lookup(o, (vm_map_trunc_page(va, PAGE_MASK) - e->vme_start) + VME_OFFSET(e));
++		if (o->internal && m != VM_PAGE_NULL && !m->vmp_busy && !m->vmp_absent && !VMP_ERROR_GET(m) && !m->vmp_cleaning && !m->vmp_laundry) {
++			uint32_t *p = (uint32_t *)(phystokv(ptoa(VM_PAGE_GET_PHYS_PAGE(m))) + (va & PAGE_MASK));
++			uint32_t seen = was;
++			if (os_atomic_cmpxchgv(p, was, now, &seen, acq_rel)) {
++				m->vmp_dirty = TRUE;
++				ok = true;
++			} else {
++				ok = seen == now;
++			}
++		}
++		vm_object_unlock(o);
++	}
++	vm_map_found_entry_sh_unlock(ctx, &map);
++	return ok;
++}
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+index 8a0f8f2..2fc0df6 100644
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -556,6 +556,8 @@ retry:
+ 		return KERN_MEMORY_ERROR;
+ 	case VM_FAULT_BUSY:
+ 		return KERN_ALREADY_WAITING;
++	case VM_FAULT_INTERRUPTED:
++		return MACH_SEND_INTERRUPTED;           /* a signal came in meanwhile: the access is made again */
+ 	default:
+ 		return error_code ? error_code : KERN_MEMORY_ERROR;
+ 	}
+@@ -870,7 +872,9 @@ retry_src_fault:
+ 			    offset + cur_offset, (vm_offset_t)copy, dst_vaddr, slide_info_page_size,
+ 			    slide_start_address);
+ 			kfree_data(copy, PAGE_SIZE);
+-			if (kr != KERN_SUCCESS) {
++			if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++				retval = kr;
++			} else if (kr != KERN_SUCCESS) {
+ 				shared_region_pager_slid_error++;
+ 				retval = KERN_MEMORY_ERROR;
+ 			} else {

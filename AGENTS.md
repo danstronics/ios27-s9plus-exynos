@@ -57,7 +57,7 @@ You need an Apple silicon Mac with about 110 GB free. Work in order. Do not go o
 
 ## Changing the code
 
-- XNU's own files are changed by `patches/0002`, applied inside `work/scion-kernel/build/dxb-12377/xnu`. Drivers and tools are changed by `0001` and `0003`, in `work/scion-kernel`.
+- XNU's own files are changed by `patches/0002` and `patches/0004`, applied inside `work/scion-kernel/build/dxb-12377/xnu`. Drivers and tools are changed by `0001` and `0003`, in `work/scion-kernel`.
 - The build copies `drivers/` over the XNU tree. Edit a driver in `drivers/`, or your change disappears.
 - Test a new library before you rely on it at startup. Three SpringBoard crashes in a row restart the phone.
 - Say what you tested on a phone and what you did not, and update `TESTING.md`.

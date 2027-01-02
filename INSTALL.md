@@ -48,7 +48,7 @@ scripts/build-kernel.sh
 cd work/scion-kernel
 ```
 
-The script clones the Scion kernel at the commit these patches were made for, applies the three patches and builds `hakios-kernel`. The build step took about 10 minutes on the test Mac. **Run all the commands below from `work/scion-kernel`.**
+The script clones the Scion kernel at the commit these patches were made for, applies the four patches and builds `hakios-kernel`. The build step took about 10 minutes on the test Mac. **Run all the commands below from `work/scion-kernel`.**
 
 ## 3. Apple's files and the libraries
 

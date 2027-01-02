@@ -1,5 +1,5 @@
 #!/bin/bash
-# build-kernel.sh [WORKDIR]: the Galaxy S9+ iOS 27 kernel from public sources plus this repository's two patches.
+# build-kernel.sh [WORKDIR]: the Galaxy S9+ iOS 27 kernel from public sources plus this repository's patches.
 # Needs an Apple silicon Mac, DEVELOPER_DIR (Xcode), KDKROOT (Apple's Kernel Debug Kit 26.5, 25F71, unpacked), and jq, gum, xcodes,
 # cmake, ninja, git, python3 from Homebrew (or in a directory named by TOOLS_BIN). Result: WORKDIR/scion-kernel/hakios-kernel
 set -euo pipefail
@@ -19,7 +19,7 @@ if [ ! -f .s9plus-1 ]; then git apply --whitespace=nowarn "$HERE/patches/0001-sc
 export OS_PROFILE=ios-27 STAR2_CAMERA=1
 if [ ! -f .s9plus-2 ]; then        # the profile's XNU tree is made first, then patched
 	ROOT=$K; DXB_WHO=s9plus; . tools/ios27/dxb-common.sh; dxb_env; dxb_setup
-	git -C "$DXB/xnu" apply --whitespace=nowarn "$HERE/patches/0002-xnu-s9plus.patch"; touch .s9plus-2
+	git -C "$DXB/xnu" apply --whitespace=nowarn "$HERE/patches/0002-xnu-s9plus.patch" "$HERE/patches/0004-xnu-s9plus-january.patch"; touch .s9plus-2
 fi
 # darwin-xnu-build sets its own PATH, with Homebrew's directory and no other: tools kept elsewhere (TOOLS_BIN) are added to it
 grep -q 'TOOLS_BIN' build/dxb-12377/build.sh ||

@@ -8,14 +8,15 @@ The earlier iOS 16.5 work is in [ios-s9plus-exynos](https://github.com/danstroni
 
 ## What works
 
-Tested on one phone, with builds up to 25 December 2026.
+Tested on one phone, with builds up to 2 January 2027.
 
 | Area | State |
 | --- | --- |
-| Graphics | Metal on the Mali-G72; Liquid Glass works |
+| Graphics | Metal on the Mali-G72. Liquid Glass works, and is off by default because the phone is smoother without it |
 | Touch | Works, including double tap to wake |
 | Auto-brightness | Works with the phone's light sensor |
 | Wi-Fi | Works |
+| Safari | Works. JavaScript scores 4.76 in Speedometer 3.1 (it was 1.78) |
 | Sound, microphone | Work |
 | Camera | Photos work. Video records at 720p, H.264, through the phone's hardware encoder |
 | Video playback | Hardware decoding, used by YouTube in Safari |
@@ -26,27 +27,29 @@ Tested on one phone, with builds up to 25 December 2026.
 
 ## Speed
 
-Average time per frame during fast scrolling on the evening of 25 December 2026, in milliseconds. 60 FPS needs 16.7 ms.
+Average time per frame during fast scrolling at 828 × 1702, with Liquid Glass off, on 2 January 2027. In milliseconds: 60 FPS needs 16.7 ms.
 
-| Screen | 828 × 1702 (default) | 1170 × 2406 (earlier build) |
-| --- | --- | --- |
-| Calendar | 16.7 | 16.7 |
-| App Library | 16.7 | 17.0 |
-| Messages | 16.9 | not measured |
-| Notes | 16.9 | 20.1 |
-| App Store | 17.2 | 20–21 |
-| Settings | 17.4 | 16.8 |
-| Maps | 17.5 | 21.7 |
-| Safari | 17.9–19.0 | 17.6 |
-| Home | 18.5 | 18.3 |
-| Photos | 18.9–19.2 | 18.9 |
-| Weather | about 20 | not measured properly |
+| Screen | Time per frame |
+| --- | --- |
+| Files | 16.7 |
+| Messages | 16.7 |
+| App Library | 16.9 |
+| App Store | 16.9 |
+| Home | 17.1 |
+| Calendar | 17.2 |
+| Settings | 17.3 |
+| Maps | 17.4 |
+| Notes | 17.7 |
+| Safari | 17.2–18.9 |
+| Music | 19.2 |
+| Photos | 19.3 |
+| Weather | 20–32 |
 
-The first column comes from one run on the current build (Messages from an earlier one). It leaves out frames drawn before the finger touches the screen, which the second column may still include, so compare the two with care.
+Opening Control Centre takes 16.7 ms per frame. 13% of its frames were slow with Liquid Glass on, and 0 to 2% with it off.
 
 - Safari stops for about 0.1 s when a scroll begins and its toolbar folds.
 - Photos has a few pauses of 70 to 100 ms.
-- Weather still drops about one frame in seven. An earlier figure of 30 ms here was too high: the test took lines missing from the USB log for pauses.
+- Weather is the slowest app. One CPU core is busy the whole time it scrolls.
 - Control Centre pulled down quickly starts about 0.14 s after the finger touches (it was 0.24 s).
 - Opening an app takes about a quarter of a second before the animation starts. In that time the CPU mostly waits for memory, so a faster clock hardly helps.
 - When the phone gets hot, the kernel lowers the CPU speed and everything slows down.
@@ -56,12 +59,14 @@ The first column comes from one run on the current build (Messages from an earli
 An app on the Home screen with:
 
 - **Resolution:** Low (828 × 1702) or High (1170 × 2406). Changing it needs a restart.
-- **Liquid Glass:** Clear, Half or Tinted.
+- **Fast Look:** on by default. It turns Liquid Glass off in the whole system and gives the Home screen and Control Centre flat tints over one shared blur. Photos, Maps, App Store and Safari keep the glass, because they crash or lose parts of the screen without it.
+- **Liquid Glass:** Clear, Half or Tinted, when Fast Look is off.
 - **Reduce Transparency** and **Reduce Motion.**
 
 ## Known problems
 
 - Magnifier shows a black picture.
+- Signing in to iCloud does not work: Apple's server refuses the phone. This project does not try to get around that.
 - Calls and mobile data do not work. GPS does not work.
 - Double tap to wake does not use the proximity sensor, so the screen can turn on in a pocket.
 - Rotation and landscape need more testing.
@@ -79,5 +84,7 @@ An app on the Home screen with:
 **Using Codex or Claude Code?** Open this repository in it and ask it to build iOS for your S9+. [AGENTS.md](AGENTS.md) gives it the steps, the checks and the safety rules.
 
 ## Credits and licences
+
+The flat look of the Home screen follows findings from the **noglass** tweak by meowfox ([jinsb.meowfox.net](https://jinsb.meowfox.net)). The code here is written anew.
 
 Most of this port is the work of the Scion project, HakiOS, Apple's open-source XNU and Mesa. See [NOTICE](NOTICE) and [LICENSE](LICENSE). This is an independent project, not affiliated with Apple or Samsung.
